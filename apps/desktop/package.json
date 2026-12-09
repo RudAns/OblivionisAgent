@@ -1,6 +1,6 @@
 {
   "name": "@oblivionis/desktop",
-  "version": "0.9.18",
+  "version": "0.9.19",
   "private": true,
   "type": "module",
   "scripts": {
@@ -30,6 +30,7 @@
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
     "rehype-raw": "^7.0.0",
+    "rehype-sanitize": "^6",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {

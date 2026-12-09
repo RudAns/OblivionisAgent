@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
+import rehypeSanitize from "rehype-sanitize";
 import { useT } from "../i18n/index.js";
 
 function inTauri(): boolean {
@@ -537,7 +538,9 @@ export function DocViewer() {
                 )}
                 {!loadingContent && !contentErr && selFile.ext === "md" && (
                   <div className="md-render">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={mdComponents}>
+                    {/* rehypeRaw 让 md 里的内联 HTML 生效；紧跟 rehypeSanitize(GitHub 同款白名单)去掉 script/iframe/
+                        on* 事件等——md 可能是访客让机器人写进 cwd 的，不净化 = 页面里跑任意脚本、调全部 Tauri 命令 */}
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]} components={mdComponents}>
                       {content}
                     </ReactMarkdown>
                   </div>

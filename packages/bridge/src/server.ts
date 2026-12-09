@@ -25,6 +25,17 @@ function materialGraph(cfg: { claude?: unknown; graph: { nodes: Array<{ id: stri
  * 哪些会话节点的"实质内容"变了：节点自身 data、或与它相连的边(人格/技能/路由等)。
  * 全局 claude 配置(binPath/forkModel…)变了 → undefined = 全部。
  */
+export function isTrustedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // 非浏览器客户端
+  try {
+    const u = new URL(origin);
+    if (u.protocol === "tauri:") return true;
+    return ["tauri.localhost", "localhost", "127.0.0.1"].includes(u.hostname);
+  } catch {
+    return false; // "null"(file:// / sandbox iframe)等一律拒
+  }
+}
+
 export function changedNodes(
   before: { claude?: unknown; graph: { nodes: Array<{ id: string; data: unknown }>; edges: Array<{ source: string; target: string }> } },
   after: typeof before,
@@ -115,7 +126,14 @@ export class ControlServer {
   constructor(private port: number, private deps: ServerDeps) {}
 
   start(): void {
-    this.wss = new WebSocketServer({ host: "127.0.0.1", port: this.port });
+    this.wss = new WebSocketServer({
+      host: "127.0.0.1",
+      port: this.port,
+      // 防跨站 WebSocket 劫持(CSWSH)：浏览器对 WS 不做同源限制，任意网页都能 new WebSocket("ws://127.0.0.1:8920")
+      // 读走配置/转录、改 claude.binPath 达成 RCE。浏览器发起的连接必带 Origin → 只放行本 App 的 webview
+      // (tauri.localhost / tauri:// / 本机 dev server)；Node 进程(审批 MCP 等)不带 Origin，照常放行。
+      verifyClient: (info: { origin?: string }) => isTrustedOrigin(info.origin),
+    });
     this.wss.on("connection", (ws) => {
       this.clients.add(ws);
       this.send(ws, { type: "config", config: this.deps.store.get() });
@@ -126,7 +144,14 @@ export class ControlServer {
       if (u) this.send(ws, { type: "usage-status", ...u });
       this.send(ws, { type: "cost-summary", ...this.deps.getCost() });
       this.send(ws, { type: "knowledge-inbox", items: this.deps.knowledge.all() });
-      ws.on("message", (raw) => this.onClientMessage(raw.toString(), ws));
+      ws.on("message", (raw) => {
+        // 单条消息处理出错(如 set-config 的 zod 校验抛错)只记日志，别把整个引擎打挂
+        try {
+          this.onClientMessage(raw.toString(), ws);
+        } catch (e) {
+          this.deps.log.error(`处理 WS 消息失败: ${(e as Error).message}`);
+        }
+      });
       ws.on("close", () => this.clients.delete(ws));
       ws.on("error", () => this.clients.delete(ws));
     });

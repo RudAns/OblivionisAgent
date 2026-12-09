@@ -277,6 +277,31 @@ function dropTargetsFor(
   return [];
 }
 
+/**
+ * 把「引擎维护的字段」(会话节点的 sessionId / groupSessions)按引擎配置覆盖到画布节点上——包括清空。
+ * 这些字段只由引擎写(首次 fork 写回、按群分身、刷新快照清空)；画布若拿自己的旧值回存，
+ * 就会把引擎的改动冲掉(刷新快照失效、分身映射回滚)。无变化时返回原数组(同引用)。
+ */
+function overlayEngineFields(nodes: Node[], config: OblivionisConfig): Node[] {
+  const byId = new Map(config.graph.nodes.map((n) => [n.id, n]));
+  let changed = false;
+  const out = nodes.map((nd) => {
+    const src = byId.get(nd.id);
+    if (!src || src.kind !== "claude-session") return nd;
+    const sd = src.data as { sessionId?: string; groupSessions?: Record<string, string> };
+    const d = nd.data as Record<string, unknown>;
+    const same =
+      sd.sessionId === d.sessionId && JSON.stringify(sd.groupSessions ?? null) === JSON.stringify(d.groupSessions ?? null);
+    if (same) return nd;
+    changed = true;
+    const data: Record<string, unknown> = { ...d, sessionId: sd.sessionId, groupSessions: sd.groupSessions };
+    if (data.sessionId === undefined) delete data.sessionId;
+    if (data.groupSessions === undefined) delete data.groupSessions;
+    return { ...nd, data };
+  });
+  return changed ? out : nodes;
+}
+
 function graphToRf(config: OblivionisConfig, status: Record<string, string>): {
   nodes: Node[];
   edges: Edge[];
@@ -455,7 +480,8 @@ function Inner() {
     localStorage.setItem("oblivionis-hotkey-key", hotkeyKey);
   }, [hotkeyKey]);
   useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window) || !hotkeyEnabled || !hotkeyKey.trim()) return;
+    // 只在主窗注册：画布窗也挂着同一个组件，两边先 unregister 再 register，谁后挂载谁抢到 → 按热键弹出的是画布窗
+    if (!("__TAURI_INTERNALS__" in window) || WIN_MODE !== "main" || !hotkeyEnabled || !hotkeyKey.trim()) return;
     const key = hotkeyKey.trim();
     void (async () => {
       try {
@@ -566,6 +592,8 @@ function Inner() {
   }, []);
   // 撤销/重做：记录画布"settled"状态历史。防抖记录，仅实质变化(节点/连线/位置/条件)入栈，纯选中不记。
   type GraphSnap = { nodes: Node[]; edges: Edge[]; sig: string };
+  // 上一份引擎配置里的节点/连线 id(画布窗合并"引擎新增"时用)
+  const engineIdsRef = useRef<{ nodes: Set<string>; edges: Set<string> }>({ nodes: new Set(), edges: new Set() });
   const historyRef = useRef<{ past: GraphSnap[]; future: GraphSnap[]; lastSnap: GraphSnap | null; applying: boolean }>(
     { past: [], future: [], lastSnap: null, applying: false },
   );
@@ -599,29 +627,53 @@ function Inner() {
             }
             break;
           }
+          const engineIds = {
+            nodes: new Set(msg.config.graph.nodes.map((n) => n.id)),
+            edges: new Set(msg.config.graph.edges.map((e) => e.id)),
+          };
           if (!graphInit.current) {
             const { nodes: n, edges: e } = graphToRf(msg.config, statusRef.current);
             setNodes(n);
             setEdges(e);
             graphInit.current = true;
           } else {
-            // 已初始化：绝不再用引擎的图覆盖画布（避免清空未保存改动），仅回填会话 id
+            // 已初始化：绝不用引擎的图整体覆盖画布(会清掉还没存的编辑)，只做两件事——
+            // ① 引擎维护的字段(sessionId/groupSessions，含清空)以引擎为准；
+            // ② 引擎自己新增的节点/连线(如飞书里一句话建的定时任务)并进来。判定"新增"=上一份引擎配置里没有、
+            //    画布里也没有——这样画布刚删掉、还没来得及存盘的节点不会被加回来。
+            // 以前只回填 sessionId，其余引擎改动在画布下次自动保存时被整图覆盖掉(定时节点消失/刷新快照失效)。
+            const prev = engineIdsRef.current;
+            const { nodes: en, edges: ee } = graphToRf(msg.config, statusRef.current);
             setNodes((cur) => {
-              let changed = false;
-              const next = cur.map((nd) => {
-                const src = msg.config.graph.nodes.find((x) => x.id === nd.id);
-                if (src && src.kind === "claude-session") {
-                  const sid = (src.data as { sessionId?: string }).sessionId;
-                  if (sid && sid !== (nd.data as { sessionId?: string }).sessionId) {
-                    changed = true;
-                    return { ...nd, data: { ...nd.data, sessionId: sid } };
-                  }
-                }
-                return nd;
-              });
-              return changed ? next : cur; // 无变化返回同引用，避免触发自动保存循环
+              let next = overlayEngineFields(cur, msg.config);
+              const have = new Set(next.map((n) => n.id));
+              const added = en.filter((n) => !have.has(n.id) && !prev.nodes.has(n.id));
+              if (added.length) next = [...next, ...added];
+              return next; // 无变化时 overlay 返回同引用，避免触发自动保存循环
             });
+            setEdges((cur) => {
+              const have = new Set(cur.map((e) => e.id));
+              const added = ee.filter((e) => !have.has(e.id) && !prev.edges.has(e.id));
+              return added.length ? [...cur, ...added] : cur;
+            });
+            // 撤销历史里的快照也按引擎字段修正：否则 Ctrl+Z 会把 sessionId 撤回旧值(下一条飞书消息又重新 fork)
+            const h = historyRef.current;
+            const fix = (s: GraphSnap): GraphSnap => {
+              const nodes2 = overlayEngineFields(s.nodes, msg.config);
+              if (nodes2 === s.nodes) return s;
+              let sig = s.sig;
+              try {
+                sig = JSON.stringify(rfToGraph(nodes2, s.edges));
+              } catch {
+                /* ignore */
+              }
+              return { ...s, nodes: nodes2, sig };
+            };
+            h.past = h.past.map(fix);
+            h.future = h.future.map(fix);
+            if (h.lastSnap) h.lastSnap = fix(h.lastSnap);
           }
+          engineIdsRef.current = engineIds;
           break;
         }
         case "session-event": {
@@ -1389,6 +1441,11 @@ function Inner() {
 
   // 打开(保活)某会话节点的终端并切到终端标签（画布双击 / 折叠菜单双击共用）
   const openTerminalForNode = useCallback((nodeId: string) => {
+    // 画布窗不开终端：否则同一会话在两个窗口各起一个 claude --resume，同时写一份 transcript。转给主窗打开。
+    if (WIN_MODE === "canvas") {
+      void tauriEmit("oblivionis-open-terminal", { nodeId });
+      return;
+    }
     setHomeOpen(false);
     if (!termIds.current.has(nodeId)) termIds.current.set(nodeId, crypto.randomUUID());
     setSelected(nodeId);
@@ -1510,6 +1567,31 @@ function Inner() {
       console.warn(`[cap] 小人弹窗失败: ${(e as Error)?.message ?? e}（窗口/能力问题，需重新部署）`);
     }
   }, [mascotSec]);
+
+  // 画布窗里双击/右键「打开终端」→ 主窗聚焦并打开
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window) || WIN_MODE !== "main") return;
+    let un: (() => void) | undefined;
+    let disposed = false;
+    void tauriListen<{ nodeId: string }>("oblivionis-open-terminal", async (e) => {
+      try {
+        const w = getCurrentWindow();
+        if (await w.isMinimized()) await w.unminimize();
+        await w.show();
+        await w.setFocus();
+      } catch {
+        /* ignore */
+      }
+      openTerminalForNode(e.payload.nodeId);
+    }).then((f) => {
+      if (disposed) f();
+      else un = f;
+    });
+    return () => {
+      disposed = true;
+      un?.();
+    };
+  }, [openTerminalForNode]);
 
   // 点小人 → 主窗口聚焦并跳到那个完成的会话。只在主窗跑：否则画布窗也会响应、把自己 show 出来。
   useEffect(() => {

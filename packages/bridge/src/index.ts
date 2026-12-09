@@ -382,7 +382,8 @@ async function main() {
     }
 
     // 自助命令(仅主人)：/status 状态卡、/doctor 自检卡(允许前面带 @机器人)。路由之前拦截。
-    const cmdMatch = inbound.text.toLowerCase().match(/\/(status|doctor|retry|continue)\b/);
+    // 只认消息开头(可带若干 @提及)的命令——以前全文任意位置匹配，"看下 api/v1/status" 会被当成 /status 吞掉
+    const cmdMatch = inbound.text.toLowerCase().match(/^\s*(?:@\S+\s*)*\/(status|doctor|retry|continue)\b/);
     if (cmdMatch) {
       const sub = cmdMatch[1];
       // B3 /retry · /continue：重跑/续跑本群最近一条消息(任何人可用；就是重发那条/发一句"继续")
@@ -391,7 +392,14 @@ async function main() {
           void handleInbound({ ...inbound, text: "继续" });
         } else {
           const base = lastInbound.get(inbound.chatId);
-          if (base) void handleInbound(base);
+          // 以「发 /retry 的人」的身份重放：否则访客 /retry 主人的上一条命令 = 以主人权限再执行一遍
+          if (base)
+            void handleInbound({
+              ...base,
+              senderId: inbound.senderId,
+              senderName: inbound.senderName,
+              messageId: inbound.messageId,
+            });
           else
             await gateway.transport
               ?.reply(inbound.chatId, "（没有可重试的上一条消息）", { replyToMessageId: inbound.messageId })
@@ -1079,6 +1087,9 @@ async function main() {
     server.stop();
     process.exit(0);
   };
+  // 兜底：漏掉的异常/拒绝只记日志，不让一条消息把常驻引擎带崩(飞书长连接、会话队列全丢)
+  process.on("unhandledRejection", (r) => log.error(`未处理的 Promise 拒绝: ${(r as Error)?.message ?? String(r)}`));
+  process.on("uncaughtException", (e) => log.error(`未捕获异常: ${e.message}`));
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

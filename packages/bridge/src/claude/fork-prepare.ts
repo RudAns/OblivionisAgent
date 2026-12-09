@@ -20,15 +20,17 @@ export interface ForkPrepareOptions {
 export async function forkAndSanitize(o: ForkPrepareOptions): Promise<string> {
   const forkId = await runForkInit(o);
   const file = transcriptPath(o.cwd, forkId);
-  if (existsSync(file)) {
-    try {
-      sanitizeTranscript(file, o.secrets);
-      o.log("info", `访客会话 ${forkId} 已脱敏(${o.secrets.length} 条密钥)`);
-    } catch (e) {
-      o.log("warn", `脱敏 fork 失败: ${(e as Error).message}`);
-    }
-  } else {
-    o.log("warn", `未找到 fork transcript: ${file}`);
+  // 安全相关一律 fail-closed：脱敏失败/找不到 fork 文件就不把这个分身交出去(否则访客用的是未脱敏的上下文)
+  if (!existsSync(file)) {
+    o.log("error", `未找到 fork transcript，拒绝使用未脱敏分身: ${file}`);
+    throw new Error("fork 脱敏失败：找不到 fork 出来的会话文件");
+  }
+  try {
+    sanitizeTranscript(file, o.secrets);
+    o.log("info", `访客会话 ${forkId} 已脱敏(${o.secrets.length} 条密钥)`);
+  } catch (e) {
+    o.log("error", `脱敏 fork 失败，拒绝使用: ${(e as Error).message}`);
+    throw new Error(`fork 脱敏失败：${(e as Error).message}`);
   }
   return forkId;
 }

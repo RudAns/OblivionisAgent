@@ -535,35 +535,75 @@ fn save_paste_image_blocking(b64: String, ext: String) -> Result<String, String>
 /// 点击终端里的文件路径时打开它：.md 用 VSCode，.html 等用默认程序(浏览器)。相对路径按会话 cwd(base) 解析。
 #[tauri::command]
 fn open_path(path: String, base: String) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    // 经 cmd 启动 code/start 是为了走 PATHEXT 把 `code`→`code.cmd`；但 cmd 会闪一个黑色控制台窗。
-    // CREATE_NO_WINDOW(0x08000000) 让这个中转 cmd 不创建控制台——VSCode/浏览器是独立 GUI 进程，照常打开。
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let p = std::path::Path::new(&path);
+    // ⚠️ 安全：以前经 `cmd /c start "" <path>` / `cmd /c code <path>` 打开——Rust 只在含空格/引号时加引号，
+    // `&` `|` 原样交给 cmd → 点一个 `https://a/?x=1&calc` 的链接就执行命令；`start` 也会直接运行 exe/bat/UNC。
+    // 而链接来自终端输出 / 文档查看器里的 md(可能是访客让机器人写进 cwd 的)。现在：不经 cmd，
+    // 网址只放行 http(s)，本地文件只放行白名单扩展名，交给 explorer(=ShellExecute 默认关联)打开。
+    let trimmed = path.trim();
+    let lower_raw = trimmed.to_lowercase();
+    if lower_raw.starts_with("http://") || lower_raw.starts_with("https://") {
+        if trimmed.chars().any(|c| c.is_control() || c == '"') {
+            return Err("链接含非法字符".into());
+        }
+        std::process::Command::new("explorer.exe")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if lower_raw.contains("://") || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("只支持打开 http(s) 链接和本机文件".into());
+    }
+    let p = std::path::Path::new(trimmed);
     let full = if p.is_absolute() || base.is_empty() {
         p.to_path_buf()
     } else {
         std::path::Path::new(&base).join(p)
     };
     let full_str = full.to_string_lossy().to_string();
-    let lower = full_str.to_lowercase();
-    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-    if lower.ends_with(".md") || lower.ends_with(".markdown") {
-        std::process::Command::new(&comspec)
-            .args(["/c", "code", &full_str])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("用 VSCode 打开失败(确认 code 在 PATH): {e}"))?;
-    } else {
-        // .html 等：用默认关联程序打开（html 默认即浏览器）
-        std::process::Command::new(&comspec)
-            .args(["/c", "start", "", &full_str])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+    if full_str.starts_with("\\\\") {
+        return Err("不支持网络路径".into());
     }
+    let ext = full.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    const VIEWABLE: &[&str] = &[
+        "html", "htm", "txt", "log", "json", "csv", "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg",
+    ];
+    if ext == "md" || ext == "markdown" {
+        // VSCode：直接起 Code.exe(从 PATH 里的 bin\code.cmd 反推)，不经 cmd；找不到就用系统默认程序
+        if let Some(code) = find_vscode_exe() {
+            std::process::Command::new(code)
+                .arg(&full)
+                .spawn()
+                .map_err(|e| format!("用 VSCode 打开失败: {e}"))?;
+            return Ok(());
+        }
+    } else if !VIEWABLE.contains(&ext.as_str()) {
+        return Err(format!("出于安全考虑不直接打开 .{ext} 文件"));
+    }
+    if !full.is_file() {
+        return Err("文件不存在".into());
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(&full)
+        .spawn()
+        .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 找 VSCode 主程序：PATH 里某个 `...\bin\code.cmd` 的上一级就是 Code.exe。
+fn find_vscode_exe() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.join("code.cmd").is_file() {
+            if let Some(parent) = dir.parent() {
+                let exe = parent.join("Code.exe");
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 从一行 transcript JSON 里抠出 "timestamp":"..." 的值（不整行 parse，省时）。
@@ -609,12 +649,23 @@ fn local_date_of(ts: &str, tz_off_min: i64) -> Option<String> {
 }
 
 /// 单个 transcript 的活动计数(增量缓存用)。upto = 已计入的字节位置(总落在行尾之后)。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct FileScan {
     len: u64,
     upto: u64,
     days: std::collections::HashMap<String, (u64, u64)>, // date → (messages, tools)
     msg_days: std::collections::HashSet<String>,         // 有消息的日期(算会话数)
+}
+
+/// 持久化的活动缓存：key = "截至日|时区"，变了整体作废。
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ActivityCache {
+    key: String,
+    files: std::collections::HashMap<String, FileScan>, // transcript 绝对路径 → 计数
+}
+
+fn activity_cache_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".oblivionis").join("activity-cache.json")
 }
 
 fn byte_before_is_newline(path: &std::path::Path, pos: u64) -> bool {
@@ -632,47 +683,49 @@ fn byte_before_is_newline(path: &std::path::Path, pos: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// 读 [start, end) 的完整行计入 acc；skip_first=窗口首行可能被截断，丢。末尾不完整的行留到下次。
-fn count_window(
+/// 从 start 起**流式逐行**读到文件末尾，把完整行计入 acc(不把整个文件读进内存——单个 transcript 可达上百 MB)。
+/// skip_first=起点可能在行中间，丢首行。末尾没写完的半行不计、不前进，留到下次。
+fn count_from(
     path: &std::path::Path,
     start: u64,
-    end: u64,
+    flen: u64,
     skip_first: bool,
     last_computed: &str,
     tz_off_min: i64,
     acc: &mut FileScan,
 ) {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut buf = Vec::new();
-    let ok = std::fs::File::open(path)
-        .and_then(|mut f| {
-            f.seek(SeekFrom::Start(start))?;
-            f.take(end.saturating_sub(start)).read_to_end(&mut buf)
-        })
-        .is_ok();
-    if !ok {
-        return; // 不更新 len → 下次仍视为"有变化"重试
-    }
-    acc.len = end;
-    let complete = match buf.iter().rposition(|&b| b == b'\n') {
-        Some(i) => i + 1,
-        None => {
-            acc.upto = start; // 一整行都还没写完
-            return;
-        }
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return, // 不更新 len → 下次重试
     };
-    acc.upto = start + complete as u64;
-    let text = String::from_utf8_lossy(&buf[..complete]);
-    for (idx, line) in text.lines().enumerate() {
-        if skip_first && idx == 0 {
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut r = BufReader::with_capacity(1 << 20, f);
+    let mut pos = start;
+    let mut line: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut first = true;
+    loop {
+        line.clear();
+        let n = match r.read_until(b'\n', &mut line) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 || line.last() != Some(&b'\n') {
+            break; // EOF，或最后一行还没写完
+        }
+        pos += n as u64;
+        if std::mem::take(&mut first) && skip_first {
             continue;
         }
-        let is_msg = line.contains("\"type\":\"assistant\"") || line.contains("\"type\":\"user\"");
-        let is_tool = line.contains("\"type\":\"tool_use\"");
+        let text = String::from_utf8_lossy(&line);
+        let is_msg = text.contains("\"type\":\"assistant\"") || text.contains("\"type\":\"user\"");
+        let is_tool = text.contains("\"type\":\"tool_use\"");
         if !is_msg && !is_tool {
             continue;
         }
-        let date = match extract_ts(line).and_then(|ts| local_date_of(&ts, tz_off_min)) {
+        let date = match extract_ts(&text).and_then(|ts| local_date_of(&ts, tz_off_min)) {
             Some(d) => d,
             None => continue,
         };
@@ -688,12 +741,18 @@ fn count_window(
             e.1 += 1;
         }
     }
+    acc.len = flen.max(pos);
+    acc.upto = pos;
 }
 
-/// 扫各 project 目录下「最近 ~10 天改过」的 transcript，把「缓存截至日(last_computed)之后」每条消息
-/// 按它**自己的本地日期**计入对应天——这样被 resume 的老会话在某天的活动也算到那天(而非会话起始日)，
-/// 解决「昨天/今天是灰格」。只读每个文件末尾 ~8MB(append-only，近期消息都在尾部)、子串计数不逐行 parse、
-/// 60s TTL 缓存。返回 [{date, messageCount, sessionCount, toolCallCount}]，date 均 > last_computed。
+/// 扫各 project 目录下「最近 ~45 天改过」的 transcript，把「缓存截至日(last_computed)之后」每条消息
+/// 按它**自己的本地日期**计入对应天——这样被 resume 的老会话在某天的活动也算到那天(而非会话起始日)。
+///
+/// 为什么要整文件统计 + 持久化增量缓存：Claude 的 stats-cache.json 已停更(停在 lastComputedDate)，日历/近 7 天
+/// 全靠这里。以前只读每个文件末尾 8MB——跨多天的大会话(1M 上下文动辄上百 MB)前几天的活动被截掉，
+/// 过去几天严重偏低、今天显得一枝独秀。现在每个文件只在第一次完整流式读一遍，结果落盘
+/// `~/.oblivionis/activity-cache.json`；之后文件没变就复用、变长只读新增部分(实测增量 ~ms 级)。
+/// 返回 [{date, messageCount, sessionCount, toolCallCount}]，date 均 > last_computed。60s TTL 结果缓存。
 fn scan_recent_sessions(home: &std::path::Path, last_computed: &str, tz_off_min: i64) -> serde_json::Value {
     use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, OnceLock};
@@ -707,25 +766,28 @@ fn scan_recent_sessions(home: &std::path::Path, last_computed: &str, tz_off_min:
             }
         }
     }
+    // 每文件增量计数缓存：首次从磁盘载入；截至日/时区变了整体作废。整次扫描持锁 = 并发请求串行，无死锁。
+    static FILES: OnceLock<Mutex<ActivityCache>> = OnceLock::new();
+    let files_cell = FILES.get_or_init(|| {
+        let loaded = std::fs::read_to_string(activity_cache_path(home))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ActivityCache>(&s).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    });
+    let mut cache = files_cell.lock().unwrap_or_else(|p| p.into_inner());
+    let key = format!("{last_computed}|{tz_off_min}");
+    if cache.key != key {
+        cache.key = key;
+        cache.files.clear();
+    }
+
     let projects = home.join(".claude").join("projects");
-    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(10 * 24 * 3600));
-    const TAIL: u64 = 8 * 1024 * 1024;
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(45 * 24 * 3600));
     let mut days: HashMap<String, (u64, u64)> = HashMap::new(); // date → (messages, tools)
     let mut day_files: HashSet<(String, String)> = HashSet::new(); // (date,file) 去重算会话数
-    // 每文件的增量计数缓存；截至日/时区变了就整体作废
-    static FILES: OnceLock<Mutex<(String, HashMap<std::path::PathBuf, FileScan>)>> = OnceLock::new();
-    let files_cell = FILES.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
-    let mut files_guard = match files_cell.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    let key = format!("{last_computed}|{tz_off_min}");
-    if files_guard.0 != key {
-        files_guard.0 = key;
-        files_guard.1.clear();
-    }
-    let files_cache = &mut files_guard.1;
-    let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dirty = false;
     if let Ok(rd) = std::fs::read_dir(&projects) {
         for proj in rd.flatten() {
             let ppath = proj.path();
@@ -752,24 +814,25 @@ fn scan_recent_sessions(home: &std::path::Path, last_computed: &str, tz_off_min:
                     }
                     Err(_) => continue,
                 };
+                let fkey = fp.to_string_lossy().to_string();
                 let fid = fp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                seen.insert(fp.clone());
-                // 增量：文件没变 → 直接用上次的计数；只是变长了(append-only) → 只读新增部分；否则整窗重扫。
-                // stats-cache.json 已停更(CLI 不再写)，"截至日之后"越积越多，每 5 分钟全量重扫 ~80MB 要 ~0.8s。
-                let prev = files_cache.get(&fp);
-                let scan = match prev {
+                seen.insert(fkey.clone());
+                let scan = match cache.files.get(&fkey) {
                     Some(c) if c.len == flen => c.clone(),
-                    Some(c) if flen > c.len && flen - c.upto <= TAIL => {
+                    Some(c) if flen > c.len => {
+                        // 只是变长了(append-only)：只读新增部分。正常 upto 在行尾之后；
+                        // 文件若被原地重写过(如 fork 脱敏)，起点可能落在行中间 → 丢首行
                         let mut next = c.clone();
-                        // 正常 upto 总在行尾之后；文件若被原地重写过(如 fork 脱敏)，起点可能落在行中间 → 丢首行
                         let mid_line = !byte_before_is_newline(&fp, c.upto);
-                        count_window(&fp, c.upto, flen, mid_line, last_computed, tz_off_min, &mut next);
+                        count_from(&fp, c.upto, flen, mid_line, last_computed, tz_off_min, &mut next);
+                        dirty = true;
                         next
                     }
                     _ => {
+                        // 新文件 / 变短(被重写)：整文件流式重算
                         let mut fresh = FileScan::default();
-                        let start = flen.saturating_sub(TAIL); // 只读末尾 ~8MB
-                        count_window(&fp, start, flen, start > 0, last_computed, tz_off_min, &mut fresh);
+                        count_from(&fp, 0, flen, false, last_computed, tz_off_min, &mut fresh);
+                        dirty = true;
                         fresh
                     }
                 };
@@ -781,11 +844,22 @@ fn scan_recent_sessions(home: &std::path::Path, last_computed: &str, tz_off_min:
                 for date in &scan.msg_days {
                     day_files.insert((date.clone(), fid.clone()));
                 }
-                files_cache.insert(fp, scan);
+                cache.files.insert(fkey, scan);
             }
         }
     }
-    files_cache.retain(|k, _| seen.contains(k)); // 移出 10 天窗口/被删的文件
+    let before = cache.files.len();
+    cache.files.retain(|k, _| seen.contains(k)); // 移出 45 天窗口/被删的文件
+    if dirty || cache.files.len() != before {
+        if let Ok(s) = serde_json::to_string(&*cache) {
+            let p = activity_cache_path(home);
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+    drop(cache);
     let mut sess: HashMap<String, u64> = HashMap::new();
     for (date, _) in &day_files {
         *sess.entry(date.clone()).or_insert(0) += 1;
@@ -1154,7 +1228,8 @@ fn read_file_b64_blocking(path: String, base: String) -> Result<String, String> 
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
-        _ => "application/octet-stream",
+        // 只给文档查看器显示图片用：其它类型一律拒(否则任意网页脚本能读 ~/.claude/.credentials.json 等)
+        _ => return Err("只支持读取图片".into()),
     };
     Ok(format!("data:{};base64,{}", mime, b64_encode(&bytes)))
 }
