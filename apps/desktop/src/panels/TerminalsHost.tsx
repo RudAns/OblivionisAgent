@@ -77,6 +77,8 @@ export interface TermInfo {
   cwd: string;
   bin: string;
   sid: string;
+  /** 「⑂ Fork 会话」分出的节点：sid 的会话还没落盘时从这条会话 fork(见 lib.rs pty_open) */
+  forkFrom?: string;
 }
 
 function inTauri(): boolean {
@@ -809,6 +811,7 @@ function TerminalView({
           cwd: info.cwd || ".",
           bin: info.bin || "claude",
           sid: info.sid || "",
+          forkFrom: info.forkFrom || null,
           cols: openedCols,
           rows: openedRows,
         });

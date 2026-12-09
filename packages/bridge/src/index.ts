@@ -514,7 +514,7 @@ async function main() {
           c.graph.edges.push({ id: randomUUID(), source: cronId, target: node.id });
         });
         hub.broadcast({ type: "config", config: store.get() });
-        sessions.invalidate();
+        sessions.invalidate(new Set([node.id])); // 只是给本会话挂了个定时节点；本条消息正在跑，跑完才换
         const ok = `⏰ 已创建定时任务：**${ps.schedule}** 触发「${ps.prompt}」，结果发到本群。\n（可在桌面端画布里调整或停用）`;
         await gateway.transport?.reply(inbound.chatId, ok, replyOptsEarly).catch(() => {});
         hub.broadcast({ type: "outbound", chatId: inbound.chatId, text: ok, ts: Date.now() });

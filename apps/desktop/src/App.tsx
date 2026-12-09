@@ -837,6 +837,111 @@ function Inner() {
     [nodes, setNodes],
   );
 
+  // 「⑂ Fork 会话」：在原会话上下文的基础上分出一个独立的新会话节点去探索别的需求。
+  // 新节点拿全新 baseSessionId + forkFrom=原会话；终端首次打开时才真正 fork(lib.rs pty_open)，
+  // 原会话不受影响。飞书分身(sessionId/groupSessions)不继承，首次飞书消息时从新 base 重新 fork。
+  // 连线只带赋能类(人格/技能/子代理)，不带飞书路由——否则同一个群会被路由到两个会话。
+  // 只在画布窗执行(图的唯一编辑端)；主窗侧栏经 tauri 事件 "oblivionis-fork-node" 转到这里。
+  const forkNodeById = useCallback(
+    (nodeId: string, newId?: string): string | null => {
+      const src = nodes.find((n) => n.id === nodeId);
+      if (!src || src.type !== "claude-session") return t("找不到该会话节点（画布还没加载完？）");
+      const sd = src.data as Record<string, unknown>;
+      // 源节点自己也是 Fork 出来、终端还没开过(base 未落盘) → 沿用它的 forkFrom，否则会 fork 一个不存在的会话
+      const baseOnDisk = sessionMetas[nodeId]?.base != null;
+      const from =
+        (sd.forkFrom && !baseOnDisk ? (sd.forkFrom as string) : "") ||
+        (sd.baseSessionId as string) ||
+        (sd.sessionId as string) ||
+        "";
+      if (!from) return t("这个会话还没有任何对话记录，没法 Fork");
+      const id = newId || crypto.randomUUID();
+      const data: Record<string, unknown> = { ...sd };
+      delete data.sessionId;
+      delete data.groupSessions;
+      delete data.status;
+      data.baseSessionId = crypto.randomUUID();
+      data.forkFrom = from;
+      data.label = `${(sd.label as string) || t("会话")} ⑂`;
+      const copy: Node = {
+        ...src,
+        id,
+        position: { x: src.position.x + 40, y: src.position.y + 120 },
+        selected: true,
+        data,
+      };
+      const enablers = new Set(["soul", "skill", "subagent"]);
+      const kindOf = (nid: string) => nodes.find((n) => n.id === nid)?.type;
+      const newEdges = edges
+        .filter((e) => e.target === nodeId && enablers.has(kindOf(e.source) ?? ""))
+        .map((e) => ({ ...e, id: crypto.randomUUID(), target: id, selected: false }));
+      setNodes((ns) => [...ns.map((n) => ({ ...n, selected: false })), copy]);
+      if (newEdges.length) setEdges((es) => [...es, ...newEdges]);
+      setSelected(id);
+      return null;
+    },
+    [nodes, edges, setNodes, setEdges, t, sessionMetas],
+  );
+  // 主窗：侧栏 Fork 后等新节点出现就打开它的终端。画布窗回 ack：失败给提示；5s 没回音(画布窗没起来)也提示。
+  const pendingForkOpenRef = useRef<Map<string, number>>(new Map()); // newId → 超时定时器
+  useEffect(() => {
+    if (WIN_MODE !== "main") return;
+    for (const [pid, timer] of pendingForkOpenRef.current) {
+      if (nodes.some((n) => n.id === pid)) {
+        window.clearTimeout(timer);
+        pendingForkOpenRef.current.delete(pid);
+        openTerminalForNode(pid);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nodes]);
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window) || WIN_MODE !== "main") return;
+    let un: (() => void) | undefined;
+    let disposed = false;
+    void tauriListen<{ newId: string; error: string | null }>("oblivionis-fork-done", (e) => {
+      const timer = pendingForkOpenRef.current.get(e.payload.newId);
+      if (timer === undefined) return;
+      window.clearTimeout(timer);
+      if (e.payload.error) {
+        pendingForkOpenRef.current.delete(e.payload.newId);
+        window.alert(`${t("Fork 失败：")}${e.payload.error}`);
+      } else {
+        // 成功：等新节点随 config 广播到达(上面的 effect 打开终端)；给 15s 兜底清理
+        pendingForkOpenRef.current.set(
+          e.payload.newId,
+          window.setTimeout(() => pendingForkOpenRef.current.delete(e.payload.newId), 15000),
+        );
+      }
+    }).then((f) => {
+      if (disposed) f();
+      else un = f;
+    });
+    return () => {
+      disposed = true;
+      un?.();
+    };
+  }, [t]);
+  // 画布窗：接主窗侧栏发来的 Fork 请求
+  const forkRef = useRef(forkNodeById);
+  forkRef.current = forkNodeById;
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window) || WIN_MODE !== "canvas") return;
+    let un: (() => void) | undefined;
+    let disposed = false;
+    void tauriListen<{ nodeId: string; newId: string }>("oblivionis-fork-node", (e) => {
+      const err = forkRef.current(e.payload.nodeId, e.payload.newId);
+      void tauriEmit("oblivionis-fork-done", { newId: e.payload.newId, error: err });
+    }).then((f) => {
+      if (disposed) f();
+      else un = f;
+    });
+    return () => {
+      disposed = true;
+      un?.();
+    };
+  }, []);
+
   const duplicateSelected = useCallback(() => {
     const id = nodes.find((n) => n.selected)?.id ?? selected ?? undefined;
     if (id) duplicateNodeById(id);
@@ -1463,6 +1568,8 @@ function Inner() {
       if (n.kind === "claude-session") {
         delete d.sessionId;
         delete d.baseSessionId;
+        delete d.forkFrom;
+        delete d.groupSessions;
       }
       if (n.kind === "webhook") delete d.token;
       return { ...n, data: d };
@@ -1764,6 +1871,7 @@ function Inner() {
           (d.sessionId as string) ||
           termIds.current.get(id) ||
           "",
+        forkFrom: (d.forkFrom as string) || undefined,
       } as TermInfo;
     })
     .filter((x): x is TermInfo => x !== null);
@@ -2002,24 +2110,36 @@ function Inner() {
         )}
         <div className="spacer" data-tauri-drag-region />
         {glanceStats && <StatsChip stats={glanceStats} onHover={() => fetchGlance(true)} />}
-        {usage?.sessionPct != null && (
-          <span
-            className={`usage-chip ${usage.sessionPct >= 85 ? "hot" : usage.sessionPct >= 60 ? "warm" : ""}`}
-            title={
-              `${t("Claude 订阅用量")}\n${t("5小时窗口: {0}%", usage.sessionPct)}${usage.sessionResets ? t(" · {0}重置", usage.sessionResets) : ""}` +
-              (usage.weekPct != null
-                ? `\n${t("本周(全模型): {0}%", usage.weekPct)}${usage.weekResets ? t(" · {0}重置", usage.weekResets) : ""}`
-                : "") +
-              `\n${t("每 5 分钟自动刷新")}`
-            }
-          >
-            <span className="usage-bar">
-              <span style={{ width: `${Math.min(100, usage.sessionPct)}%` }} />
+        {/* 5h 窗口不活跃时新版 CLI 的 /usage 不再输出 "Current session" 行——只要有周用量也照样显示，
+            否则整块(连周用量)都会消失。横条/配色跟随 5h，缺失时跟随周。 */}
+        {usage && (usage.sessionPct != null || usage.weekPct != null) && (() => {
+          const sp = usage.sessionPct;
+          const wp = usage.weekPct;
+          const hot = Math.max(sp ?? 0, wp ?? 0);
+          return (
+            <span
+              className={`usage-chip ${hot >= 85 ? "hot" : hot >= 60 ? "warm" : ""}`}
+              title={
+                `${t("Claude 订阅用量")}` +
+                (sp != null
+                  ? `\n${t("5小时窗口: {0}%", sp)}${usage.sessionResets ? t(" · {0}重置", usage.sessionResets) : ""}`
+                  : "") +
+                (wp != null
+                  ? `\n${t("本周(全模型): {0}%", wp)}${usage.weekResets ? t(" · {0}重置", usage.weekResets) : ""}`
+                  : "") +
+                `\n${t("每 5 分钟自动刷新")}`
+              }
+            >
+              <span className="usage-bar">
+                <span style={{ width: `${Math.min(100, sp ?? wp ?? 0)}%` }} />
+              </span>
+              {sp != null && <span>5h {Math.round(sp)}%</span>}
+              {wp != null && (
+                <span className={`usage-week ${sp == null ? "solo" : ""}`}>{t("周 {0}%", Math.round(wp))}</span>
+              )}
             </span>
-            5h {Math.round(usage.sessionPct)}%
-            {usage.weekPct != null && <span className="usage-week">{t("周 {0}%", Math.round(usage.weekPct))}</span>}
-          </span>
-        )}
+          );
+        })()}
         <WindowControls />
       </header>
 
@@ -2074,6 +2194,18 @@ function Inner() {
             else openTerminalForNode(id);
           }}
           onAddSession={() => void invoke("open_canvas_window").catch(() => {})}
+          onFork={(nodeId) => {
+            // 主窗不能改图：让画布窗执行 Fork，新节点随引擎 config 广播回来后自动打开它的终端
+            const newId = crypto.randomUUID();
+            pendingForkOpenRef.current.set(
+              newId,
+              window.setTimeout(() => {
+                pendingForkOpenRef.current.delete(newId);
+                window.alert(t("Fork 没有响应：节点编排窗口还没准备好，请打开画布窗口后在节点右键菜单里重试"));
+              }, 5000),
+            );
+            void tauriEmit("oblivionis-fork-node", { nodeId, newId });
+          }}
         />
 
         <div className={`main ${canvasCollapsed ? "collapsed" : ""}`}>
@@ -2849,6 +2981,21 @@ function Inner() {
                           }}
                         >
                           {t("⌨ 打开终端")}
+                        </button>
+                      )}
+                      {n?.type === "claude-session" && (
+                        <button
+                          className="ctx-item"
+                          disabled={!(n.data as { baseSessionId?: string; sessionId?: string }).baseSessionId &&
+                            !(n.data as { sessionId?: string }).sessionId}
+                          title={t("在这个会话的上下文基础上分出一个新会话节点(新 SessionID)，原会话不受影响")}
+                          onClick={() => {
+                            const err = forkNodeById(ctxMenu.id!);
+                            setCtxMenu(null);
+                            if (err) window.alert(`${t("Fork 失败：")}${err}`);
+                          }}
+                        >
+                          {t("⑂ Fork 会话")}
                         </button>
                       )}
                       <button

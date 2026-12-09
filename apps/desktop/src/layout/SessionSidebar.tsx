@@ -16,6 +16,8 @@ interface Props {
   onReorder?: (dragId: string, dropId: string, after: boolean) => void;
   onOpenTerminal: (nodeId: string) => void;
   onAddSession: () => void;
+  /** 「⑂ Fork 会话」：在该会话上下文基础上分出新会话节点 */
+  onFork?: (nodeId: string) => void;
 }
 
 /**
@@ -35,6 +37,7 @@ export function SessionSidebar({
   onReorder,
   onOpenTerminal,
   onAddSession,
+  onFork,
 }: Props) {
   const t = useT();
   // 会话卡片拖拽排序（指针拖拽；纵向，插入横线）
@@ -79,7 +82,8 @@ export function SessionSidebar({
           <div className="rail-empty">{t("没有匹配「{0}」的会话", q)}</div>
         )}
         {shown.map((n) => {
-          const d = n.data as { label?: string; cwd?: string; status?: string };
+          const d = n.data as { label?: string; cwd?: string; status?: string; baseSessionId?: string; sessionId?: string };
+          const canFork = !!(d.baseSessionId || d.sessionId);
           const open = openedTerminals.includes(n.id);
           const forkRun = d.status === "running"; // 飞书 fork 正在处理
           const termRun = !!termRunning[n.id]; // 终端正在跑
@@ -126,6 +130,19 @@ export function SessionSidebar({
                 )}
               </div>
               <div className="rail-cwd">{d.cwd || "(未设置工作区)"}</div>
+              {onFork && canFork && (
+                <button
+                  className="rail-fork"
+                  title={t("⑂ Fork：在这个会话的上下文基础上分出一个新会话(新 SessionID)，原会话不受影响")}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onFork(n.id);
+                  }}
+                >
+                  ⑂
+                </button>
+              )}
             </div>
           );
         })}

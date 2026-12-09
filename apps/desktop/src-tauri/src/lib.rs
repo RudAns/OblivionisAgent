@@ -322,6 +322,7 @@ fn pty_open_blocking(
     cwd: String,
     bin: String,
     sid: String,
+    fork_from: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
@@ -339,8 +340,16 @@ fn pty_open_blocking(
     // 会话续接：节点有 sessionId 且其 transcript 已存在 -> --resume；否则 --session-id 用同一 id 新建。
     // 这样「终端」与「飞书/测试框」驱动的是同一条会话，终端里能看到该节点的历史并接着聊。
     let resumed = !sid.is_empty() && session_exists(&cwd, &sid);
+    // 「⑂ Fork 会话」分出的节点：自己的会话还没落盘、来源会话在 → 从来源 fork 出指定 id 的新会话
+    // (claude 支持 --resume X --fork-session --session-id Y，实测 Y 带上 X 的完整上下文、X 不变)
+    let fork_src = fork_from
+        .filter(|f| !f.is_empty() && *f != sid)
+        .filter(|f| !resumed && !sid.is_empty() && session_exists(&cwd, f));
     let mut claude_args: Vec<String> = Vec::new();
-    if !sid.is_empty() {
+    if let Some(src) = fork_src {
+        claude_args.extend(["--resume".to_string(), src, "--fork-session".to_string()]);
+        claude_args.extend(["--session-id".to_string(), sid.clone()]);
+    } else if !sid.is_empty() {
         claude_args.push(if resumed { "--resume".to_string() } else { "--session-id".to_string() });
         claude_args.push(sid.clone());
     }
@@ -599,6 +608,88 @@ fn local_date_of(ts: &str, tz_off_min: i64) -> Option<String> {
     Some(format!("{ly:04}-{lm:02}-{ld:02}"))
 }
 
+/// 单个 transcript 的活动计数(增量缓存用)。upto = 已计入的字节位置(总落在行尾之后)。
+#[derive(Clone, Default)]
+struct FileScan {
+    len: u64,
+    upto: u64,
+    days: std::collections::HashMap<String, (u64, u64)>, // date → (messages, tools)
+    msg_days: std::collections::HashSet<String>,         // 有消息的日期(算会话数)
+}
+
+fn byte_before_is_newline(path: &std::path::Path, pos: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if pos == 0 {
+        return true;
+    }
+    let mut b = [0u8; 1];
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(pos - 1))?;
+            f.read_exact(&mut b)
+        })
+        .map(|_| b[0] == b'\n')
+        .unwrap_or(false)
+}
+
+/// 读 [start, end) 的完整行计入 acc；skip_first=窗口首行可能被截断，丢。末尾不完整的行留到下次。
+fn count_window(
+    path: &std::path::Path,
+    start: u64,
+    end: u64,
+    skip_first: bool,
+    last_computed: &str,
+    tz_off_min: i64,
+    acc: &mut FileScan,
+) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = Vec::new();
+    let ok = std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(start))?;
+            f.take(end.saturating_sub(start)).read_to_end(&mut buf)
+        })
+        .is_ok();
+    if !ok {
+        return; // 不更新 len → 下次仍视为"有变化"重试
+    }
+    acc.len = end;
+    let complete = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(i) => i + 1,
+        None => {
+            acc.upto = start; // 一整行都还没写完
+            return;
+        }
+    };
+    acc.upto = start + complete as u64;
+    let text = String::from_utf8_lossy(&buf[..complete]);
+    for (idx, line) in text.lines().enumerate() {
+        if skip_first && idx == 0 {
+            continue;
+        }
+        let is_msg = line.contains("\"type\":\"assistant\"") || line.contains("\"type\":\"user\"");
+        let is_tool = line.contains("\"type\":\"tool_use\"");
+        if !is_msg && !is_tool {
+            continue;
+        }
+        let date = match extract_ts(line).and_then(|ts| local_date_of(&ts, tz_off_min)) {
+            Some(d) => d,
+            None => continue,
+        };
+        if date.as_str() <= last_computed {
+            continue; // 已在 stats-cache 里
+        }
+        let e = acc.days.entry(date.clone()).or_insert((0, 0));
+        if is_msg {
+            e.0 += 1;
+            acc.msg_days.insert(date);
+        }
+        if is_tool {
+            e.1 += 1;
+        }
+    }
+}
+
 /// 扫各 project 目录下「最近 ~10 天改过」的 transcript，把「缓存截至日(last_computed)之后」每条消息
 /// 按它**自己的本地日期**计入对应天——这样被 resume 的老会话在某天的活动也算到那天(而非会话起始日)，
 /// 解决「昨天/今天是灰格」。只读每个文件末尾 ~8MB(append-only，近期消息都在尾部)、子串计数不逐行 parse、
@@ -621,6 +712,20 @@ fn scan_recent_sessions(home: &std::path::Path, last_computed: &str, tz_off_min:
     const TAIL: u64 = 8 * 1024 * 1024;
     let mut days: HashMap<String, (u64, u64)> = HashMap::new(); // date → (messages, tools)
     let mut day_files: HashSet<(String, String)> = HashSet::new(); // (date,file) 去重算会话数
+    // 每文件的增量计数缓存；截至日/时区变了就整体作废
+    static FILES: OnceLock<Mutex<(String, HashMap<std::path::PathBuf, FileScan>)>> = OnceLock::new();
+    let files_cell = FILES.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
+    let mut files_guard = match files_cell.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let key = format!("{last_computed}|{tz_off_min}");
+    if files_guard.0 != key {
+        files_guard.0 = key;
+        files_guard.1.clear();
+    }
+    let files_cache = &mut files_guard.1;
+    let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
     if let Ok(rd) = std::fs::read_dir(&projects) {
         for proj in rd.flatten() {
             let ppath = proj.path();
@@ -648,38 +753,39 @@ fn scan_recent_sessions(home: &std::path::Path, last_computed: &str, tz_off_min:
                     Err(_) => continue,
                 };
                 let fid = fp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let start = flen.saturating_sub(TAIL); // 只读末尾 ~8MB
-                let raw = read_window(&fp, start, TAIL);
-                for (idx, line) in raw.lines().enumerate() {
-                    if start > 0 && idx == 0 {
-                        continue; // 尾窗首行可能被截断，丢
+                seen.insert(fp.clone());
+                // 增量：文件没变 → 直接用上次的计数；只是变长了(append-only) → 只读新增部分；否则整窗重扫。
+                // stats-cache.json 已停更(CLI 不再写)，"截至日之后"越积越多，每 5 分钟全量重扫 ~80MB 要 ~0.8s。
+                let prev = files_cache.get(&fp);
+                let scan = match prev {
+                    Some(c) if c.len == flen => c.clone(),
+                    Some(c) if flen > c.len && flen - c.upto <= TAIL => {
+                        let mut next = c.clone();
+                        // 正常 upto 总在行尾之后；文件若被原地重写过(如 fork 脱敏)，起点可能落在行中间 → 丢首行
+                        let mid_line = !byte_before_is_newline(&fp, c.upto);
+                        count_window(&fp, c.upto, flen, mid_line, last_computed, tz_off_min, &mut next);
+                        next
                     }
-                    let is_msg = line.contains("\"type\":\"assistant\"") || line.contains("\"type\":\"user\"");
-                    let is_tool = line.contains("\"type\":\"tool_use\"");
-                    if !is_msg && !is_tool {
-                        continue;
+                    _ => {
+                        let mut fresh = FileScan::default();
+                        let start = flen.saturating_sub(TAIL); // 只读末尾 ~8MB
+                        count_window(&fp, start, flen, start > 0, last_computed, tz_off_min, &mut fresh);
+                        fresh
                     }
-                    let date = match extract_ts(line).and_then(|ts| local_date_of(&ts, tz_off_min)) {
-                        Some(d) => d,
-                        None => continue,
-                    };
-                    if date.as_str() <= last_computed {
-                        continue; // 已在缓存里
-                    }
+                };
+                for (date, (m, t)) in &scan.days {
                     let e = days.entry(date.clone()).or_insert((0, 0));
-                    if is_msg {
-                        e.0 += 1;
-                    }
-                    if is_tool {
-                        e.1 += 1;
-                    }
-                    if is_msg {
-                        day_files.insert((date, fid.clone()));
-                    }
+                    e.0 += m;
+                    e.1 += t;
                 }
+                for date in &scan.msg_days {
+                    day_files.insert((date.clone(), fid.clone()));
+                }
+                files_cache.insert(fp, scan);
             }
         }
     }
+    files_cache.retain(|k, _| seen.contains(k)); // 移出 10 天窗口/被删的文件
     let mut sess: HashMap<String, u64> = HashMap::new();
     for (date, _) in &day_files {
         *sess.entry(date.clone()).or_insert(0) += 1;
@@ -1150,8 +1256,11 @@ fn log_slow(name: &str, ms: u128) {
         let _ = std::fs::remove_file(&path);
     }
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    // 多个线程(后台命令/PTY 写线程/心跳)会同时写：加锁 + 一次写整行，否则行会互相穿插(实测出现过)
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{ts}	{name}	{ms}ms");
+        let _ = f.write_all(format!("{ts}\t{name}\t{ms}ms\n").as_bytes());
     }
 }
 
@@ -1173,10 +1282,11 @@ async fn pty_open(
     cwd: String,
     bin: String,
     sid: String,
+    fork_from: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    off_main("pty_open", move || pty_open_blocking(app, cwd, bin, sid, cols, rows)).await?
+    off_main("pty_open", move || pty_open_blocking(app, cwd, bin, sid, fork_from, cols, rows)).await?
 }
 
 /// 前端卡顿探针上报：JS 事件循环停顿 / longtask，写进同一个 ui-slow.log。

@@ -279,6 +279,16 @@ export const EN: Record<string, string> = {
   // 右键菜单 context menu
   "✎ 编辑": "✎ Edit",
   "⌨ 打开终端": "⌨ Open terminal",
+  "⑂ Fork 会话": "⑂ Fork session",
+  "在这个会话的上下文基础上分出一个新会话节点(新 SessionID)，原会话不受影响":
+    "Branch a new session node (new session ID) from this session's context; the original is untouched",
+  "⑂ Fork：在这个会话的上下文基础上分出一个新会话(新 SessionID)，原会话不受影响":
+    "⑂ Fork: branch a new session (new session ID) from this session's context; the original is untouched",
+  "找不到该会话节点（画布还没加载完？）": "Session node not found (canvas still loading?)",
+  "这个会话还没有任何对话记录，没法 Fork": "This session has no conversation yet, nothing to fork",
+  "Fork 失败：": "Fork failed: ",
+  "Fork 没有响应：节点编排窗口还没准备好，请打开画布窗口后在节点右键菜单里重试":
+    "Fork got no response: the canvas window isn't ready. Open the canvas and retry from the node's context menu",
   "就地生成一个副本（不经剪贴板）": "Make a copy in place (no clipboard)",
   "⧉ 再制": "⧉ Duplicate",
   "放入剪贴板，可粘贴到别处（含组内连线）": "Copy to clipboard, paste elsewhere (includes intra-group edges)",

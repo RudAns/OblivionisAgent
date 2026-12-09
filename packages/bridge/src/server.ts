@@ -21,6 +21,38 @@ function materialGraph(cfg: { claude?: unknown; graph: { nodes: Array<{ id: stri
   return JSON.stringify({ claude: cfg.claude, nodes, edges });
 }
 
+/**
+ * 哪些会话节点的"实质内容"变了：节点自身 data、或与它相连的边(人格/技能/路由等)。
+ * 全局 claude 配置(binPath/forkModel…)变了 → undefined = 全部。
+ */
+export function changedNodes(
+  before: { claude?: unknown; graph: { nodes: Array<{ id: string; data: unknown }>; edges: Array<{ source: string; target: string }> } },
+  after: typeof before,
+): Set<string> | undefined {
+  if (JSON.stringify(before.claude) !== JSON.stringify(after.claude)) return undefined;
+  const sig = (cfg: typeof before) => {
+    const m = new Map<string, string>();
+    for (const n of cfg.graph.nodes) {
+      const links = cfg.graph.edges
+        .filter((e) => e.source === n.id || e.target === n.id)
+        .map((e) => `${e.source}>${e.target}`)
+        .sort();
+      m.set(n.id, JSON.stringify([n.data, links]));
+    }
+    return m;
+  };
+  const a = sig(before);
+  const b = sig(after);
+  const out = new Set<string>();
+  for (const id of new Set([...a.keys(), ...b.keys()])) if (a.get(id) !== b.get(id)) out.add(id);
+  // 人格/技能等节点的内容变了，影响的是连着它的会话 → 把边的另一端也算上
+  for (const e of [...before.graph.edges, ...after.graph.edges]) {
+    if (out.has(e.source)) out.add(e.target);
+    if (out.has(e.target)) out.add(e.source);
+  }
+  return out;
+}
+
 export interface ServerDeps {
   store: ConfigStore;
   hub: Hub;
@@ -120,12 +152,13 @@ export class ControlServer {
         hub.broadcast({ type: "config", config: store.get() });
         break;
       case "set-config": {
-        const before = materialGraph(store.get());
+        const prevCfg = store.get();
+        const before = materialGraph(prevCfg);
         store.save(msg.config);
         const after = materialGraph(store.get());
-        // 仅当会话相关内容(cwd/sessionId/base/model/权限/路由等)变化才重建会话；
+        // 仅当会话相关内容(cwd/sessionId/base/model/权限/路由等)变化才重建会话，且只动变了的节点；
         // 纯布局(拖动节点)等自动保存不打断正在运行的会话。
-        if (before !== after) sessions.invalidate();
+        if (before !== after) sessions.invalidate(changedNodes(prevCfg, store.get()));
         onConfigChanged();
         hub.broadcast({ type: "config", config: store.get() });
         break;

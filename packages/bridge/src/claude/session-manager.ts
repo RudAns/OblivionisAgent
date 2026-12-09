@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { ClaudeSessionNode } from "@oblivionis/shared";
 import { ClaudeSession } from "./claude-session.js";
+import { existsSync } from "node:fs";
 import { forkAndSanitize } from "./fork-prepare.js";
+import { transcriptPath } from "./session-path.js";
 import { collectSecrets } from "../secrets.js";
 import { feishuSecret } from "../secret-store.js";
 import type { ConfigStore } from "../config-store.js";
@@ -97,6 +99,17 @@ export class SessionManager {
     return session.send(text, permissionMode, appendSystemPrompt, permCtx, onText, extraEnv);
   }
 
+  /**
+   * 飞书分身的 fork 来源。「⑂ Fork 会话」分出的节点在终端首次打开前，自己的 baseSessionId 还没落盘，
+   * 这时直接从 forkFrom(原会话) fork——上下文一致，也不会去 --resume 一个不存在的会话。
+   */
+  private forkSource(node: ClaudeSessionNode, cwd: string): string {
+    const base = node.data.baseSessionId!;
+    const from = node.data.forkFrom;
+    if (from && !existsSync(transcriptPath(cwd, base)) && existsSync(transcriptPath(cwd, from))) return from;
+    return base;
+  }
+
   /** 从 baseSessionId 重新 fork 出访客会话并脱敏，写回 sessionId（刷新快照 / 首次） */
   async prepareGuestFork(nodeId: string): Promise<void> {
     const node = this.findNode(nodeId);
@@ -113,9 +126,10 @@ export class SessionManager {
     }
     const cfg = this.store.get();
     const cwd = node.data.cwd || cfg.claude.defaultCwd || process.cwd();
-    this.log.info(`节点 ${nodeId}: 从 ${node.data.baseSessionId} fork 访客会话并脱敏…`);
+    const source = this.forkSource(node, cwd);
+    this.log.info(`节点 ${nodeId}: 从 ${source} fork 访客会话并脱敏…`);
     const forkId = await forkAndSanitize({
-      baseSessionId: node.data.baseSessionId,
+      baseSessionId: source,
       cwd,
       binPath: cfg.claude.binPath,
       secrets: collectSecrets(feishuSecret.get()),
@@ -135,9 +149,10 @@ export class SessionManager {
     }
     const cfg = this.store.get();
     const cwd = node.data.cwd || cfg.claude.defaultCwd || process.cwd();
-    this.log.info(`节点 ${nodeId} 群 ${chatId}: 从 ${node.data.baseSessionId} fork 独立分身并脱敏…`);
+    const source = this.forkSource(node, cwd);
+    this.log.info(`节点 ${nodeId} 群 ${chatId}: 从 ${source} fork 独立分身并脱敏…`);
     const forkId = await forkAndSanitize({
-      baseSessionId: node.data.baseSessionId,
+      baseSessionId: source,
       cwd,
       binPath: cfg.claude.binPath,
       secrets: collectSecrets(feishuSecret.get()),
@@ -245,8 +260,24 @@ export class SessionManager {
     for (const [k, s] of this.sessions) if (k.startsWith(`${nodeId}::`)) s.interrupt();
   }
 
-  /** 配置变更后调用：丢弃已变更节点的实例，下次发消息重建 */
-  invalidate(): void {
-    this.sessions.clear();
+  /**
+   * 配置变更后调用：丢弃受影响节点的实例，下次发消息按新配置重建。
+   * - changed 给了就只动这些节点(按 nodeId，含其按群分身 nodeId::chatId)；不给=全部。
+   * - 正在跑/有排队的实例**不立即丢**：以前直接 clear，旧实例(及其 claude 子进程)照跑，新消息却建了新实例 →
+   *   同一 sessionId 上两个 --resume 并发(串行保证失效、transcript 可能分叉)，循环「强制中断」也找不到它。
+   *   现在让它继续服务(新消息排在它后面)，跑空后再移除，之后的消息才用新配置。
+   */
+  invalidate(changed?: Set<string>): void {
+    for (const [key, s] of [...this.sessions]) {
+      const nodeId = key.split("::")[0]!;
+      if (changed && !changed.has(nodeId)) continue;
+      if (s.isIdle()) {
+        this.sessions.delete(key);
+      } else {
+        s.whenIdle(() => {
+          if (this.sessions.get(key) === s) this.sessions.delete(key);
+        });
+      }
+    }
   }
 }

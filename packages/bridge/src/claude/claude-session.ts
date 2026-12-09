@@ -126,6 +126,18 @@ export class ClaudeSession {
     });
   }
 
+  /** 没在跑、队列也空 */
+  isIdle(): boolean {
+    return !this.busy && this.queue.length === 0;
+  }
+
+  private idleWaiters: Array<() => void> = [];
+  /** 跑完当前及排队的所有消息后回调一次(已空闲则立即回调) */
+  whenIdle(cb: () => void): void {
+    if (this.isIdle()) cb();
+    else this.idleWaiters.push(cb);
+  }
+
   /** 中断当前运行 */
   interrupt(): void {
     if (this.active) {
@@ -149,6 +161,16 @@ export class ClaudeSession {
       job.reject(err instanceof Error ? err : new Error(String(err)));
     } finally {
       this.busy = false;
+      if (this.queue.length === 0) {
+        const ws = this.idleWaiters.splice(0);
+        for (const w of ws) {
+          try {
+            w();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
       void this.pump();
     }
   }

@@ -89,6 +89,15 @@ export const ClaudeSessionData = z.object({
     z.string().uuid().optional(),
   ),
   /**
+   * 「⑂ Fork 会话」的来源会话 UUID：本节点是从别的会话分出来的分支。终端首次打开时
+   * baseSessionId 的 transcript 还不存在 → 用 `--resume <forkFrom> --fork-session --session-id <baseSessionId>`
+   * 生成带完整上下文的新会话(来源会话不受影响)；之后就是普通 --resume。
+   */
+  forkFrom: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().uuid().optional(),
+  ),
+  /**
    * fork 粒度（仅当设了 baseSessionId 时有意义）：
    * - "session"（默认，旧行为）：整个会话一份 fork —— 多个群路由到本会话会共用同一上下文，可能互相串味。
    * - "group"：每个群(chatId)各自从 base fork 一份独立分身，群与群上下文互不污染。

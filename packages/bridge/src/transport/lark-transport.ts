@@ -219,11 +219,16 @@ export class LarkTransport implements FeishuTransport {
 
     const eventDispatcher = new lark.EventDispatcher({}).register({
       "im.message.receive_v1": async (data: any) => {
-        try {
-          await this.handleInbound(data);
-        } catch (e) {
-          this.opts.log("error", `解析入站消息失败: ${(e as Error).message}`);
+        // 飞书长连接要求尽快 ack，超时(~3s)会重投同一条消息。以前 await 完整处理(拉引用/下图片/查名字)
+        // 才返回，又没去重 → 一次重投 = 多跑一整轮 claude。现在：按 message_id 去重 + 立即 ack、后台处理。
+        const mid = String(data?.message?.message_id ?? "");
+        if (mid && this.seenMessage(mid)) {
+          this.opts.log("info", `飞书重投的消息已忽略 message_id=${mid}`);
+          return;
         }
+        void this.handleInbound(data).catch((e) => {
+          this.opts.log("error", `解析入站消息失败: ${(e as Error).message}`);
+        });
       },
       // 卡片按钮回调：工具权限审批(requestId+decision) / 知识收件箱裁决(kind=knowledge)。校验都在回调内做(仅主人有效)
       "card.action.trigger": async (data: any) => {
@@ -274,6 +279,19 @@ export class LarkTransport implements FeishuTransport {
       /* ignore */
     }
     this.opts.onStatus("disconnected");
+  }
+
+  /** 近 10 分钟见过的 message_id(到期清理，防无限增长)。见过返回 true，没见过则记下并返回 false。 */
+  private seenIds = new Map<string, number>();
+  private seenMessage(id: string): boolean {
+    const now = Date.now();
+    if (this.seenIds.size > 500) {
+      for (const [k, t] of this.seenIds) if (now - t > 10 * 60_000) this.seenIds.delete(k);
+    }
+    const t = this.seenIds.get(id);
+    if (t !== undefined && now - t <= 10 * 60_000) return true;
+    this.seenIds.set(id, now);
+    return false;
   }
 
   private async handleInbound(data: any): Promise<void> {
