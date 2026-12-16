@@ -51,6 +51,12 @@ export const EN: Record<string, string> = {
   "终端字号：{0}px": "Terminal font size: {0}px",
   "拖动调整所有终端字号；终端里也可 Ctrl + +/− 调整、Ctrl+0 复位。":
     "Drag to set all terminals' font size; inside a terminal you can also use Ctrl + +/− and Ctrl+0 to reset.",
+  "终端内显示图片（实验）": "Images in terminal (experimental)",
+  "开启后终端改用随包的新版 ConPTY（微软开源，VS Code 同款），claude 读图时会在终端里画缩略图。终端显示若有异常，关掉即回退系统自带版本。重启 App 生效。":
+    "Uses the bundled newer ConPTY (open source by Microsoft, same as VS Code) so claude can draw image thumbnails in the terminal. If the terminal misbehaves, turn this off to fall back to the system ConPTY. Takes effect after restarting the app.",
+  "当前：新版 ConPTY。": "Currently: bundled ConPTY.",
+  "当前：系统 ConPTY。": "Currently: system ConPTY.",
+  "需重启 App 生效。": " Restart the app to apply.",
   "🧪 路由测试（干跑·不发飞书）": "🧪 Route test (dry run · no Feishu send)",
   "选择群（飞书群节点）…": "Select a group (Feishu group node)…",
   "(未填 chatId)": "(no chatId)",

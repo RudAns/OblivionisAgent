@@ -113,6 +113,24 @@ L.push(
   "- **Microsoft Edge WebView2 Runtime**：系统运行时组件，由微软按其许可分发，本项目不重分发其二进制。",
 );
 L.push("");
+L.push("## 随包二进制");
+L.push("");
+L.push(
+  "- **Windows ConPTY**（`conpty/conpty.dll` + `conpty/OpenConsole.exe`，取自微软 NuGet 包 Microsoft.Windows.Console.ConPTY，源码 https://github.com/microsoft/terminal ）：MIT 许可，未修改。",
+);
+L.push("");
+L.push("```");
+L.push("MIT License");
+L.push("");
+L.push("Copyright (c) Microsoft Corporation. All rights reserved.");
+L.push("");
+L.push('Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:');
+L.push("");
+L.push("The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.");
+L.push("");
+L.push('THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.');
+L.push("```");
+L.push("");
 
 fs.writeFileSync("THIRD-PARTY-NOTICES.md", L.join("\n"), "utf8");
 console.log("写出 THIRD-PARTY-NOTICES.md：JS " + jsPkgs.length + " 包 + Rust " + (rust ? rust.length : 0) + " crate");

@@ -11,6 +11,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { usePointerReorder } from "../usePointerReorder.js";
 import { useT } from "../i18n/index.js";
+import { attachKittyImages, TERM_IMAGES_KEY } from "./kittyImages.js";
 
 /** 终端配色：深色(GitHub Dark Dimmed 系) / 浅色(GitHub Light 系)。切主题时整套替换。 */
 const TERM_THEME_DARK = {
@@ -228,6 +229,8 @@ function TerminalView({
     fitRef.current = fit;
     term.loadAddon(fit);
     term.open(host);
+    // claude 读图时画的缩略图(Kitty 占位符协议)：新版 ConPTY 放行数据后由它叠画到终端上
+    const kitty = attachKittyImages(term);
 
     // WebGL 渲染器。中文乱码的根因(图集页合并损坏)已由上游 xterm PR #5883 修复，
     // 我们锁定在包含该修复的 6.1-beta/0.20-beta 构建(与 VS Code 消费同一渠道)，无需再定时刷图集。
@@ -814,11 +817,22 @@ function TerminalView({
     term.registerLinkProvider({
       provideLinks(line: number, callback: (links: ILink[] | undefined) => void) {
         const y0 = line - 1;
-        const links: ILink[] = [];
-        for (const h of scan([y0])) links.push(makeLink(h)); // 本行内完整的路径
-        // 跨行的路径：本行是前半截(与下一行拼) / 本行是后半截(与上一行拼)
-        for (const h of scan([y0, y0 + 1])) if (h.cross) links.push(makeLink(h));
-        if (y0 > 0) for (const h of scan([y0 - 1, y0])) if (h.cross) links.push(makeLink(h));
+        // 先找跨行的路径：本行是前半截(与下一行拼) / 本行是后半截(与上一行拼)
+        const cross = [
+          ...scan([y0, y0 + 1]).filter((h) => h.cross),
+          ...(y0 > 0 ? scan([y0 - 1, y0]).filter((h) => h.cross) : []),
+        ];
+        // 本行在跨行链接里占的列区间。和它重叠的"本行内"匹配要丢掉——后半截 `\cow-compare.png` 自己也像个
+        // 相对路径，若留着，鼠标在第二行命中的是这个读不到文件的假链接(实测：只有悬停第一行才出图)
+        const covered = cross.map((h) => ({
+          from: h.start.y === line ? h.start.x : 1,
+          to: h.end.y === line ? h.end.x : term.cols,
+        }));
+        const links: ILink[] = cross.map(makeLink);
+        for (const h of scan([y0])) {
+          if (covered.some((c) => h.start.x <= c.to && h.end.x >= c.from)) continue;
+          links.push(makeLink(h)); // 本行内完整的路径
+        }
         callback(links.length ? links : undefined);
       },
     });
@@ -895,6 +909,8 @@ function TerminalView({
           forkFrom: info.forkFrom || null,
           cols: openedCols,
           rows: openedRows,
+          // 设置「终端内显示图片」(默认开)：首个终端打开时决定是否接管新版 ConPTY，改了要重启 App
+          newConpty: localStorage.getItem(TERM_IMAGES_KEY) !== "0",
         });
         ptyIdRef.current = ptyId;
         ptySizeRef.current?.seed(openedCols, openedRows);
@@ -1005,6 +1021,11 @@ function TerminalView({
       }
       try {
         inputDisp.dispose();
+      } catch {
+        /* ignore */
+      }
+      try {
+        kitty.dispose();
       } catch {
         /* ignore */
       }

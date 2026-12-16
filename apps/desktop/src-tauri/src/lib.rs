@@ -317,6 +317,58 @@ fn resolve_terminal_skills(sid: &str) -> Option<String> {
     }
 }
 
+/// 新版 ConPTY（随包 `conpty/conpty.dll` + `OpenConsole.exe`，来自微软 NuGet 包
+/// Microsoft.Windows.Console.ConPTY，MIT）。系统自带的 ConPTY 会吞掉 Kitty/Sixel 图片序列，
+/// 新版原样放行 → claude 读图时能在终端里画缩略图。
+/// portable-pty 首次 openpty 时 `LoadLibrary("conpty.dll")`：同名模块已加载就直接复用，
+/// 所以在第一次 openpty 之前按完整路径预加载即可「接管」；不预加载 = 走系统 ConPTY（设置里关掉即回退）。
+/// 进程内只决定一次（首个终端打开时），改设置需重启 App 生效。返回值=实际是否用上新版。
+static CONPTY_NEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn conpty_decide(app: &tauri::AppHandle, want_new: bool) -> bool {
+    *CONPTY_NEW.get_or_init(|| want_new && preload_conpty(app))
+}
+
+/// 设置页展示用：None=还没开过终端(未决定)；Some(true)=新版 ConPTY；Some(false)=系统 ConPTY。
+#[tauri::command]
+fn conpty_status() -> Option<bool> {
+    CONPTY_NEW.get().copied()
+}
+
+#[cfg(windows)]
+fn preload_conpty(app: &tauri::AppHandle) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(r) = app.path().resource_dir() {
+        dirs.push(r.join("conpty"));
+    }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        dirs.push(d.join("conpty"));
+    }
+    for d in dirs {
+        let dll = d.join("conpty.dll");
+        // conpty.dll 在自己所在目录找 OpenConsole.exe；缺了它就别接管
+        if !dll.is_file() || !d.join("OpenConsole.exe").is_file() {
+            continue;
+        }
+        let w: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        if !unsafe { LoadLibraryW(w.as_ptr()) }.is_null() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn preload_conpty(_app: &tauri::AppHandle) -> bool {
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pty_open_blocking(
     app: tauri::AppHandle,
     cwd: String,
@@ -325,8 +377,10 @@ fn pty_open_blocking(
     fork_from: Option<String>,
     cols: u16,
     rows: u16,
+    new_conpty: bool,
 ) -> Result<String, String> {
     let state = app.state::<PtyState>();
+    let images = conpty_decide(&app, new_conpty);
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -380,6 +434,11 @@ fn pty_open_blocking(
     // 显式继承当前进程环境，确保子进程能通过 PATH 找到 claude/cmd
     for (k, v) in std::env::vars() {
         cmd.env(k, v);
+    }
+    if images {
+        // 只在新版 ConPTY 真的接管后才让 claude 画图：系统 ConPTY 会吞掉图片数据，只剩一块空框
+        cmd.env("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1");
+        cmd.env("CLAUDE_CODE_IMAGE_THUMBNAILS", "1");
     }
     if !cwd.is_empty() {
         cmd.cwd(&cwd);
@@ -1352,6 +1411,7 @@ async fn off_main<T: Send + 'static>(
 
 /// 打开终端：查会话文件(可能扫全部 project 目录)、读 config 解析技能、起 cmd/claude —— 都放后台线程。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn pty_open(
     app: tauri::AppHandle,
     cwd: String,
@@ -1360,8 +1420,10 @@ async fn pty_open(
     fork_from: Option<String>,
     cols: u16,
     rows: u16,
+    new_conpty: Option<bool>,
 ) -> Result<String, String> {
-    off_main("pty_open", move || pty_open_blocking(app, cwd, bin, sid, fork_from, cols, rows)).await?
+    let new_conpty = new_conpty.unwrap_or(false);
+    off_main("pty_open", move || pty_open_blocking(app, cwd, bin, sid, fork_from, cols, rows, new_conpty)).await?
 }
 
 /// 前端卡顿探针上报：JS 事件循环停顿 / longtask，写进同一个 ui-slow.log。
@@ -1469,7 +1531,7 @@ pub fn run() {
         .manage(BridgeProc::default())
         .manage(PtyState::default())
         .invoke_handler(tauri::generate_handler![
-            pty_open, pty_write, pty_resize, pty_close, save_paste_image, open_path,
+            pty_open, conpty_status, pty_write, pty_resize, pty_close, save_paste_image, open_path,
             context_estimate, claude_stats, claude_status, app_version, set_feishu_secret, has_feishu_secret,
             reports_dir, open_md_viewer, open_canvas_window, session_dirs, list_md_files, read_md, read_file_b64,
             write_text_file, log_ui_stall

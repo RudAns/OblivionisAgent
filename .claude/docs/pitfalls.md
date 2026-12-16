@@ -158,6 +158,19 @@ FitAddon.proposeDimensions 拿 **父容器 computed height** 当可用高度（�
 **修法**：`.terminal-host{padding:0}`，内边距移到 `.terminal-host .xterm` 上（FitAddon 的设计用法，
 它明确扣 terminal.element 的 padding）。以后想调终端留白只改 `.xterm` 那条，别碰宿主。
 
+### C14. 终端里的图片：系统 ConPTY 吞序列 → 随包新版 ConPTY（2026-12-16 实测）
+- 系统自带(inbox) ConPTY（build 26100 实测）：iTerm2 `OSC 1337` 放行，**Kitty(APC `ESC _G`)和 Sixel(DCS)被吞**。
+  随包的 `conpty/`（微软 NuGet 1.25.2611）三种都原样放行。portable-pty 0.8 首次 openpty 时
+  `LoadLibrary("conpty.dll")`，同名模块已加载即复用 → `lib.rs conpty_decide` 在首个终端前按完整路径预加载来接管。
+  **进程内只决定一次**，设置「终端内显示图片」改了要重启 App。
+- claude 只在 `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`(+`CLAUDE_CODE_IMAGE_THUMBNAILS=1`) 时画图，画法=Kitty
+  **Unicode 占位符**（U=1）：APC 传 PNG（可能分块 m=1/m=0，之后还有一条 `a=p` 放置），再画 c×r 个
+  `U+10EEEE`+行/列变音符，前景真彩色=图片 id。伪装 iTerm2 拿不到 1337 图（实测）。
+  **只在新版 ConPTY 真接管后才设这俩 env**——否则图片数据被吞，屏幕只剩一块方框字形。
+- xterm 官方 addon-image（含最新 beta）**不支持占位符模式**，`kittyImages.ts` 自己渲染：`registerApcHandler({final:'G'})`
+  存图 + 每帧扫可视区占位格叠 `<img>`（只盖那几格，见 C7b）。用 `@xterm/headless` 回放 `pty_claude_img` 抓的字节可离线测 `scanPlacements`。
+- 新版 ConPTY 的重绘/缩放行为可能与 C3/C3a/C9 记录的不同（理论上更好，VS Code 同款）；出怪问题先关这个开关对比。
+
 ## D. Windows 专属
 
 ### D1. .bat/.cmd 必须 CRLF + 纯 ASCII
