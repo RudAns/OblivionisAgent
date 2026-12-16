@@ -141,6 +141,8 @@ function TerminalView({
   const [searchText, setSearchText] = useState("");
   const [imgChips, setImgChips] = useState<ImgChip[]>([]);
   const [zoomChip, setZoomChip] = useState<ImgChip | null>(null);
+  // 终端里图片路径的悬停缩略图(err=读取失败时的提示)
+  const [hoverImg, setHoverImg] = useState<{ url: string; x: number; y: number; err?: string } | null>(null);
   const chipsRef = useRef<ImgChip[]>([]); // 给卸载时统一 revoke blob URL
   const addChip = (c: ImgChip) =>
     setImgChips((cs) => {
@@ -699,45 +701,124 @@ function TerminalView({
     };
     term.textarea?.addEventListener("keydown", onImeKeydown, true);
 
-    // 可点击路径：.md 点击→VSCode 打开、.html 点击→浏览器打开（仅点击时打开，不自动打开）
+    // 可点击路径：.md 点击→VSCode 打开、.html 点击→浏览器打开、图片→悬停出缩略图 / 点击在 App 内放大。
+    // claude 不会往终端里"画"图，只打印图片路径(如截图对比 cow-compare.png)——在这层识别路径给预览，
+    // 不依赖 Sixel/iTerm2 图片协议，也不怕 ConPTY 吞转义序列。
+    const IMG_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+    const PATH_RE =
+      // 两个后顾：盘符前不能紧跟字母(否则 https:// 的 "s:/" 被当盘符)、相对路径不能从 URL/路径中间起头
+      /(?:(?<![A-Za-z])[A-Za-z]:[\\/][^\s"'`<>|*?]+?|(?<![\w:/\\.\-])\.{0,2}[\\/]?[\w.\-][\w.\-\\/]*?)\.(?:md|markdown|html?|png|jpe?g|gif|webp|bmp|svg)\b/gi;
+    // 逐 cell 重建某行文本，并记录每个字符所在的终端列（正确处理中文等双宽字符）
+    const lineCells = (y0: number): { text: string; colAt: number[] } | null => {
+      const buf = term.buffer.active.getLine(y0);
+      if (!buf) return null;
+      let text = "";
+      const colAt: number[] = [];
+      for (let col = 0; col < buf.length; ) {
+        const cell = buf.getCell(col);
+        const w = cell ? cell.getWidth() : 1;
+        if (!cell || w === 0) {
+          col += 1;
+          continue;
+        }
+        const s = cell.getChars() || " ";
+        for (let k = 0; k < s.length; k++) colAt.push(col);
+        text += s;
+        col += w;
+      }
+      return { text, colAt };
+    };
+    // 把相邻两行拼起来找"跨行"的路径：claude(Ink) 自己按宽度硬折行，长路径会被拆成两行、第二行还带缩进。
+    // 只在上一行几乎写满(末字符在右边缘附近)且末尾不是空白时才拼，避免把无关的两行误连。
+    type Pos = { x: number; y: number };
+    const scan = (ys: number[]): { text: string; start: Pos; end: Pos; cross: boolean }[] => {
+      let text = "";
+      const pos: Pos[] = [];
+      let boundary = -1;
+      for (let i = 0; i < ys.length; i++) {
+        const lc = lineCells(ys[i]!);
+        if (!lc) return [];
+        let t = lc.text;
+        let off = 0;
+        if (i > 0) {
+          const prevEnd = text.replace(/\s+$/, "");
+          const lastCol = pos[prevEnd.length - 1]?.x ?? 0;
+          if (!prevEnd || lastCol < term.cols - 14) return []; // 上一行没写满 → 不是折行
+          text = prevEnd;
+          pos.length = prevEnd.length;
+          boundary = text.length;
+          off = t.length - t.replace(/^\s+/, "").length; // 去掉续行缩进
+          t = t.slice(off);
+        }
+        for (let k = 0; k < t.length; k++) pos.push({ x: (lc.colAt[k + off] ?? 0) + 1, y: ys[i]! + 1 });
+        text += t;
+      }
+      const out: { text: string; start: Pos; end: Pos; cross: boolean }[] = [];
+      PATH_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = PATH_RE.exec(text)) !== null) {
+        const s0 = m.index;
+        const e0 = m.index + m[0].length - 1;
+        out.push({
+          text: m[0],
+          start: pos[s0]!,
+          end: pos[e0]!,
+          cross: boundary > 0 && s0 < boundary && e0 >= boundary,
+        });
+      }
+      return out;
+    };
+    const imgCache = new Map<string, string>(); // 路径 → data URL
+    const loadImg = async (path: string): Promise<string> => {
+      const hit = imgCache.get(path);
+      if (hit) return hit;
+      const url = await invoke<string>("read_file_b64", { path, base: info.cwd || "" });
+      if (imgCache.size > 30) imgCache.clear();
+      imgCache.set(path, url);
+      return url;
+    };
+    let hoverSeq = 0;
+    const makeLink = (h: { text: string; start: Pos; end: Pos }): ILink => {
+      const path = h.text;
+      const isImg = IMG_RE.test(path);
+      return {
+        range: { start: h.start, end: h.end },
+        text: path,
+        activate: () => {
+          if (isImg) {
+            void loadImg(path)
+              .then((url) => setZoomChip({ url, name: path.split(/[\\/]/).pop() || path, w: 0, h: 0, path }))
+              .catch((e) => setHoverImg({ url: "", err: String(e), x: 0, y: 0 }));
+          } else {
+            void invoke("open_path", { path, base: info.cwd || "" }).catch(() => {});
+          }
+        },
+        hover: isImg
+          ? (ev: MouseEvent) => {
+              const seq = ++hoverSeq;
+              const x = ev.clientX;
+              const y = ev.clientY;
+              void loadImg(path)
+                .then((url) => seq === hoverSeq && setHoverImg({ url, x, y }))
+                .catch(() => {});
+            }
+          : undefined,
+        leave: isImg
+          ? () => {
+              hoverSeq++;
+              setHoverImg(null);
+            }
+          : undefined,
+      };
+    };
     term.registerLinkProvider({
       provideLinks(line: number, callback: (links: ILink[] | undefined) => void) {
-        const buf = term.buffer.active.getLine(line - 1);
-        if (!buf) {
-          callback(undefined);
-          return;
-        }
-        // 逐 cell 重建该行文本，并记录每个字符所在的终端列（正确处理中文等双宽字符）
-        let text = "";
-        const colAt: number[] = [];
-        for (let col = 0; col < buf.length; ) {
-          const cell = buf.getCell(col);
-          const w = cell ? cell.getWidth() : 1;
-          if (!cell || w === 0) {
-            col += 1;
-            continue;
-          }
-          const s = cell.getChars() || " ";
-          for (let k = 0; k < s.length; k++) colAt.push(col);
-          text += s;
-          col += w;
-        }
-        const re =
-          /(?:[A-Za-z]:[\\/][^\s"'`<>|*?]+|\.{0,2}[\\/]?[\w.\-][\w.\-\\/]*)\.(?:md|markdown|html?|htm)\b/gi;
+        const y0 = line - 1;
         const links: ILink[] = [];
-        let m: RegExpExecArray | null;
-        while ((m = re.exec(text)) !== null) {
-          const matched = m[0];
-          const sCol = colAt[m.index] ?? 0;
-          const eCol = colAt[m.index + matched.length - 1] ?? sCol;
-          links.push({
-            range: { start: { x: sCol + 1, y: line }, end: { x: eCol + 1, y: line } },
-            text: matched,
-            activate: () => {
-              void invoke("open_path", { path: matched, base: info.cwd || "" }).catch(() => {});
-            },
-          });
-        }
+        for (const h of scan([y0])) links.push(makeLink(h)); // 本行内完整的路径
+        // 跨行的路径：本行是前半截(与下一行拼) / 本行是后半截(与上一行拼)
+        for (const h of scan([y0, y0 + 1])) if (h.cross) links.push(makeLink(h));
+        if (y0 > 0) for (const h of scan([y0 - 1, y0])) if (h.cross) links.push(makeLink(h));
         callback(links.length ? links : undefined);
       },
     });
@@ -1145,6 +1226,24 @@ function TerminalView({
               </span>
             </button>
           ))}
+        </div>
+      )}
+      {hoverImg && hoverImg.url && (
+        <div
+          className="term-img-hover"
+          style={{
+            left: Math.min(hoverImg.x + 14, window.innerWidth - 340),
+            top: hoverImg.y + 260 > window.innerHeight ? Math.max(8, hoverImg.y - 260) : hoverImg.y + 18,
+          }}
+        >
+          <img src={hoverImg.url} alt="" />
+          <span>{tr("点击放大")}</span>
+        </div>
+      )}
+      {hoverImg && hoverImg.err && (
+        <div className="term-img-err" onClick={() => setHoverImg(null)}>
+          {tr("图片打不开：")}
+          {hoverImg.err}
         </div>
       )}
       {zoomChip && (

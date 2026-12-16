@@ -421,6 +421,7 @@ export const EN: Record<string, string> = {
   "关闭 (Esc)": "Close (Esc)",
   "移除预览（不影响已粘进输入的路径）": "Remove preview (doesn't affect paths already pasted into input)",
   "点击任意处关闭": "Click anywhere to close",
+  "图片打不开：": "Can't open image: ",
   "真实终端仅在桌面应用中可用（浏览器开发版不支持）。":
     "A real terminal is only available in the desktop app (not in the browser dev build).",
   "双击画布上的「Claude 会话」节点打开终端。多个终端会同时保活，切换/切标签都不会关闭。":

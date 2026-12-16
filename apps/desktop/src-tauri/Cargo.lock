@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "oblivionis-desktop"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "base64 0.22.1",
  "chrono",

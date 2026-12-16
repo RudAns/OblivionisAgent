@@ -3158,6 +3158,46 @@ button.primary {
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
 }
 
+/* 终端里图片路径：悬停缩略图(不挡鼠标，跟随指针附近) */
+.term-img-hover {
+  position: fixed;
+  z-index: 49;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.term-img-hover img {
+  max-width: 320px;
+  max-height: 220px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+.term-img-hover span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.term-img-err {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  max-width: 420px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid rgba(244, 112, 103, 0.5);
+  color: #f47067;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 /* ---- 知识收件箱 ---- */
 .inbox {
   padding: 10px 12px;
