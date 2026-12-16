@@ -49,7 +49,8 @@ cargo run --example pty_diamond  # 扫原始字节里有没有某字符/DEC 字�
 cargo run --example pty_img_probe   # 测 ConPTY 是否放行 iTerm2/Sixel/Kitty 三种图片序列
 cargo run --example pty_claude_img -- <cwd> "<让 claude 读某图的提示>" CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1
                                     # 真跑 claude(haiku)读图，原始输出存 %TEMP%\pty_claude_img.out
-# 后两个要测新版 ConPTY：先把 conpty/conpty.dll + OpenConsole.exe 复制到 target/debug/examples/
+# 后两个要测新版 ConPTY：从 NuGet 包 Microsoft.Windows.Console.ConPTY 取 conpty.dll + OpenConsole.exe
+# 放到 target/debug/examples/（随包方案已撤回，见 pitfalls C14）
 ```
 
 原则：终端显示问题**先抓原始字节**分清"claude 发的"还是"我们渲染的"，再动手。

@@ -58,7 +58,6 @@ import { useI18n, useT, tStatic, type Lang } from "./i18n/index.js";
 import { IconMoon, IconSun, IconMonitor } from "./layout/icons.js";
 import { SessionSidebar } from "./layout/SessionSidebar.js";
 import { HomeView } from "./layout/HomeView.js";
-import { TERM_IMAGES_KEY } from "./panels/kittyImages.js";
 import { UpdateBanner } from "./layout/UpdateBanner.js";
 import { StatusBar } from "./layout/StatusBar.js";
 import { StatsChip, BrandInfo, type StatsData, type StatusData, type AppVer } from "./layout/GlanceChips.js";
@@ -540,19 +539,6 @@ function Inner() {
   useEffect(() => {
     localStorage.setItem("oblivionis-mascot-sec", String(mascotSec));
   }, [mascotSec]);
-  // 终端内显示图片(新版 ConPTY + Kitty 占位符渲染)：默认开；首个终端打开时定型，改了需重启 App
-  const [termImages, setTermImages] = useState<boolean>(() => localStorage.getItem(TERM_IMAGES_KEY) !== "0");
-  useEffect(() => {
-    localStorage.setItem(TERM_IMAGES_KEY, termImages ? "1" : "0");
-  }, [termImages]);
-  // 进程里实际用的是哪个 ConPTY：null=还没开过终端
-  const [conptyNew, setConptyNew] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!settingsOpen) return;
-    invoke<boolean | null>("conpty_status")
-      .then((v) => setConptyNew(v ?? null))
-      .catch(() => setConptyNew(null));
-  }, [settingsOpen]);
   // 终端字号：设置界面滑杆 + 终端内 Ctrl+/- 共用一个存档；改动广播给所有已开终端实时生效
   const [termFontSize, setTermFontSize] = useState<number>(() => {
     const s = parseInt(localStorage.getItem("oblivionis-term-fontsize") || "", 10);
@@ -2629,34 +2615,6 @@ function Inner() {
               />
               <div className="hint" style={{ marginTop: 6 }}>
                 {t("拖动调整所有终端字号；终端里也可 Ctrl + +/− 调整、Ctrl+0 复位。")}
-              </div>
-
-              <div className="settings-label" style={{ marginTop: 16 }}>{t("终端内显示图片（实验）")}</div>
-              <div className="seg">
-                {(
-                  [
-                    [false, t("关")],
-                    [true, t("开")],
-                  ] as [boolean, string][]
-                ).map(([v, label]) => (
-                  <button
-                    key={String(v)}
-                    className={`seg-btn ${termImages === v ? "on" : ""}`}
-                    onClick={() => setTermImages(v)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <div className="hint" style={{ marginTop: 6 }}>
-                {t("开启后终端改用随包的新版 ConPTY（微软开源，VS Code 同款），claude 读图时会在终端里画缩略图。终端显示若有异常，关掉即回退系统自带版本。重启 App 生效。")}
-                {conptyNew !== null && (
-                  <>
-                    {" "}
-                    {conptyNew ? t("当前：新版 ConPTY。") : t("当前：系统 ConPTY。")}
-                    {conptyNew !== termImages && <b>{t("需重启 App 生效。")}</b>}
-                  </>
-                )}
               </div>
 
               <div className="settings-label" style={{ marginTop: 16 }}>{t("全局唤起热键（默认关）")}</div>
