@@ -1,7 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Node } from "@xyflow/react";
 import { usePointerReorder } from "../usePointerReorder.js";
 import { useT } from "../i18n/index.js";
+import { prettyAccel } from "../voice.js";
 
 interface Props {
   claudeNodes: Node[];
@@ -18,6 +20,12 @@ interface Props {
   onAddSession: () => void;
   /** 「⑂ Fork 会话」：在该会话上下文基础上分出新会话节点 */
   onFork?: (nodeId: string) => void;
+  /** 各会话绑的语音热键(nodeId → 热键) */
+  voiceKeys?: Record<string, string>;
+  /** 右键菜单「语音热键」：打开绑定弹窗（只在主窗提供） */
+  onVoiceBind?: (nodeId: string) => void;
+  /** 右键菜单「解除语音热键」 */
+  onVoiceUnbind?: (nodeId: string) => void;
 }
 
 /**
@@ -38,8 +46,21 @@ export function SessionSidebar({
   onOpenTerminal,
   onAddSession,
   onFork,
+  voiceKeys,
+  onVoiceBind,
+  onVoiceUnbind,
 }: Props) {
   const t = useT();
+  // 会话卡片右键菜单
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [menu]);
   // 会话卡片拖拽排序（指针拖拽；纵向，插入横线）
   const { dragId, dropClass, itemProps } = usePointerReorder(onReorder, "vertical");
   // 会话多时才露出搜索框：按名称/工作区过滤，找会话不用一路滚
@@ -95,9 +116,18 @@ export function SessionSidebar({
               key={n.id}
               className={`rail-card ${activeTerminalId === n.id ? "active" : ""} ${
                 selected === n.id && activeTerminalId !== n.id ? "sel" : ""
-              } ${sweep} ${d.status === "error" ? "err" : ""} ${dragId === n.id ? "dragging" : ""} ${dropClass(n.id)}`}
+              } ${sweep} ${d.status === "error" ? "err" : ""} ${dragId === n.id ? "dragging" : ""} ${dropClass(n.id)} ${voiceKeys?.[n.id] ? "has-voice" : ""}`}
               title={`${d.cwd || ""}\n${t("单击=查看此会话(保持当前 终端/转录 视图) · 拖动可排序")}`}
               {...itemProps(n.id, () => onOpenTerminal(n.id))}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                // 靠近窗口右/下边缘时往里收，免得菜单被切掉
+                setMenu({
+                  id: n.id,
+                  x: Math.min(e.clientX, window.innerWidth - 230),
+                  y: Math.min(e.clientY, window.innerHeight - 120),
+                });
+              }}
             >
               <div className="rail-card-top">
                 <span className={`rail-dot status-${d.status ?? "idle"}`} />
@@ -143,10 +173,65 @@ export function SessionSidebar({
                   ⑂
                 </button>
               )}
+              {voiceKeys?.[n.id] && (
+                <span
+                  className="rail-voice"
+                  title={t("🎙 语音热键 {0}：按住说话、松开自动发送到这个会话（App 在后台也行）。右键卡片可修改/解除", prettyAccel(voiceKeys[n.id]!))}
+                >
+                  🎙<span className="rail-voice-key">{prettyAccel(voiceKeys[n.id]!)}</span>
+                </span>
+              )}
             </div>
           );
         })}
       </div>
+      {menu &&
+        (() => {
+          const n = claudeNodes.find((x) => x.id === menu.id);
+          if (!n) return null;
+          const d = n.data as { label?: string; baseSessionId?: string; sessionId?: string };
+          const bound = voiceKeys?.[n.id];
+          const run = (fn: (id: string) => void) => () => {
+            setMenu(null);
+            fn(n.id);
+          };
+          return createPortal(
+            <div
+              className="ctx-backdrop"
+              onClick={() => setMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu(null);
+              }}
+            >
+              <div className="ctx-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
+                <div className="ctx-head">{d.label || t("会话")}</div>
+                {onVoiceBind && (
+                  <button className="ctx-item" onClick={run(onVoiceBind)}>
+                    {bound ? t("🎙 修改语音热键…") : t("🎙 绑定语音热键…")}
+                    {bound && <span className="ctx-kbd">{prettyAccel(bound)}</span>}
+                  </button>
+                )}
+                {onVoiceUnbind && bound && (
+                  <button className="ctx-item" onClick={run(onVoiceUnbind)}>
+                    {t("✕ 解除语音热键")}
+                  </button>
+                )}
+                {onFork && (
+                  <button
+                    className="ctx-item"
+                    disabled={!d.baseSessionId && !d.sessionId}
+                    title={t("在这个会话的上下文基础上分出一个新会话节点(新 SessionID)，原会话不受影响")}
+                    onClick={run(onFork)}
+                  >
+                    {t("⑂ Fork 会话")}
+                  </button>
+                )}
+              </div>
+            </div>,
+            document.body,
+          );
+        })()}
     </div>
   );
 }

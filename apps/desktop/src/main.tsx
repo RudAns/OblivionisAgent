@@ -9,7 +9,7 @@ import { LangProvider } from "./i18n/index.js";
 import "./styles.css";
 
 // 禁用 webview 原生右键菜单（Reload / 检查 等）——只在「可编辑文本框」里保留（右键复制/粘贴有用）。
-// 画布上的节点 / 连线 / 画板有各自的自定义右键菜单（onContextMenu 里已 preventDefault），不受影响。
+// 侧栏会话卡片、画布上的节点 / 连线 / 画板有各自的自定义右键菜单（onContextMenu 里已 preventDefault），不受影响。
 window.addEventListener("contextmenu", (e) => {
   const el = e.target as Element | null;
   const editable =

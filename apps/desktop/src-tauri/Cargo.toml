@@ -1,6 +1,6 @@
 [package]
 name = "oblivionis-desktop"
-version = "0.9.22"
+version = "0.9.23"
 description = "OblivionisAgent desktop (Tauri)"
 edition = "2021"
 rust-version = "1.77"
@@ -35,3 +35,5 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 
 [dev-dependencies]
 vte = "0.11"
+# examples/hotkey_hold.rs：实测全局热键在 Windows 上能否收到「松开」(语音热键按住说话依赖它)；与 tauri 全局快捷键插件同版本
+global-hotkey = "=0.8.0"

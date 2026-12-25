@@ -51,6 +51,9 @@ cargo run --example pty_claude_img -- <cwd> "<让 claude 读某图的提示>" CL
                                     # 真跑 claude(haiku)读图，原始输出存 %TEMP%\pty_claude_img.out
 # 后两个要测新版 ConPTY：从 NuGet 包 Microsoft.Windows.Console.ConPTY 取 conpty.dll + OpenConsole.exe
 # 放到 target/debug/examples/（随包方案已撤回，见 pitfalls C14）
+cargo run --example pty_voice -- <cwd> <settings.json> 14,24 40   # 开 tap 听写后定时发空格，看 REC/报错
+    # PROBE_SAY="文字" 在第 12 秒发一句并回车看回复语言；PROBE_APPEND=系统提示；PROBE_MODEL=default 用默认模型
+cargo run --example hotkey_hold -- Ctrl+Alt+F9 10   # 全局热键按住/松开是否各报一次（语音热键依赖）
 ```
 
 原则：终端显示问题**先抓原始字节**分清"claude 发的"还是"我们渲染的"，再动手。

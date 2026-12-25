@@ -1233,6 +1233,11 @@ button.primary {
 .ctx-item:hover {
   background: rgba(var(--accent-rgb), 0.16);
 }
+.ctx-item:disabled {
+  opacity: 0.45;
+  background: transparent;
+  cursor: default;
+}
 .ctx-item.danger {
   color: #ff8585;
 }
@@ -4836,4 +4841,82 @@ button.dash-card:hover {
   background: #fff;
   border-radius: 999px;
   transition: width 0.2s;
+}
+
+/* 会话绑了语音热键：卡片右下角常驻小标签（绑定/修改/解除在右键菜单里） */
+.rail-voice {
+  position: absolute;
+  right: 34px;
+  bottom: 6px;
+  height: 22px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1;
+}
+.rail-voice-key {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 10.5px;
+}
+/* .popup 默认绝对定位在左上角；这里交给 backdrop 的 flex 居中 */
+.popup.voice-bind-box {
+  position: relative;
+  top: auto;
+  left: auto;
+  width: 420px;
+  max-width: calc(100vw - 40px);
+}
+.voice-bind-box .popup-body {
+  padding: 12px 16px 16px;
+}
+.voice-bind-key {
+  margin: 14px 0 8px;
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  text-align: center;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 18px;
+  color: var(--text);
+  min-height: 24px;
+}
+.voice-bind-key.empty {
+  color: var(--muted);
+  font-size: 13px;
+  font-family: inherit;
+}
+.voice-bind-err {
+  color: #e5534b;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+.voice-notice {
+  position: fixed;
+  left: 50%;
+  top: 60px; /* 放顶部：底部是 claude 输入行，不能盖 */
+  transform: translateX(-50%);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(720px, calc(100vw - 40px));
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 12.5px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+}
+.voice-notice button {
+  flex-shrink: 0;
+}
+.rail-card.has-voice .rail-cwd {
+  padding-right: 146px;
 }

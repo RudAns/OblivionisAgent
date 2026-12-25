@@ -11,6 +11,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { usePointerReorder } from "../usePointerReorder.js";
 import { useT } from "../i18n/index.js";
+import { VOICE_EVENT, VOICE_STATUS_EVENT, createVoiceController, readPrompt, type VoiceEventDetail } from "../voice.js";
 
 /** 终端配色：深色(GitHub Dark Dimmed 系) / 浅色(GitHub Light 系)。切主题时整套替换。 */
 const TERM_THEME_DARK = {
@@ -79,6 +80,8 @@ export interface TermInfo {
   sid: string;
   /** 「⑂ Fork 会话」分出的节点：sid 的会话还没落盘时从这条会话 fork(见 lib.rs pty_open) */
   forkFrom?: string;
+  /** 绑了语音热键：claude 听写语言(如 "korean")。终端启动时定型，见 voice.ts / lib.rs voice_launch */
+  voice?: string;
 }
 
 function inTauri(): boolean {
@@ -130,6 +133,7 @@ function TerminalView({
   const actReportRef = useRef(false);
   const actTimerRef = useRef<number | undefined>(undefined);
   // 用户在本终端按过键没（真·键盘事件，不含 xterm 对程序查询的自动应答）→ 区分"任务"与"启动噪音"
+  const userInputAtRef = useRef(0); // 用户最近一次亲手输入的时刻(语音热键据此避免抢发)
   const typedRef = useRef(false);
   const searchRef = useRef<SearchAddon | null>(null);
   /** PTY resize 的统一入口（带尺寸比对 + 清缓冲迎接 ConPTY 重放），供激活/重绘 effect 使用 */
@@ -906,6 +910,7 @@ function TerminalView({
           forkFrom: info.forkFrom || null,
           cols: openedCols,
           rows: openedRows,
+          voiceLang: info.voice || null,
         });
         ptyIdRef.current = ptyId;
         ptySizeRef.current?.seed(openedCols, openedRows);
@@ -928,6 +933,7 @@ function TerminalView({
       // onData 含 xterm 对程序查询的自动应答，不能用来判定"用户用过"(那个交给真键盘事件 typedRef)；
       // 但拿来做回显时间窗仍可：紧随其后的输出当回显、不刷光。
       lastInputAt = performance.now();
+      if (!/^\x1b\[/.test(data)) userInputAtRef.current = lastInputAt; // 排除焦点/鼠标/终端应答等自动序列
       if (ptyId) invoke("pty_write", { id: ptyId, data }).catch(() => {});
     });
     // 给 PTY 发 resize 的唯一入口：尺寸没变就不发（防冗余重绘）。
@@ -1044,6 +1050,35 @@ function TerminalView({
     // 故意空依赖：终端只创建一次，cwd/sid 在首次打开时定型（运行中的会话）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 语音热键（App 的全局热键 → 这里）：控制器看着终端画面决定发什么键（见 voice.ts）。
+  // 直接写 PTY，不经键盘 → App 在后台/最小化、终端没聚焦也照样生效。
+  useEffect(() => {
+    const ctl = createVoiceController({
+      read: () => (termRef.current ? readPrompt(termRef.current) : { kind: "none", text: "", rec: false, around: "" }),
+      send: (data) => {
+        const id = ptyIdRef.current;
+        if (id) void invoke("pty_write", { id, data }).catch(() => {});
+      },
+      lastUserInput: () => userInputAtRef.current,
+      onStatus: (status) => {
+        // 发出了一条消息：算"用户发起的正式任务"，跑完照样插完成小旗
+        if (status === "processing") typedRef.current = true;
+        window.dispatchEvent(new CustomEvent(VOICE_STATUS_EVENT, { detail: { nodeId: info.nodeId, status } }));
+      },
+    });
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<VoiceEventDetail>).detail;
+      if (!d || d.nodeId !== info.nodeId) return;
+      if (d.phase === "start") ctl.start();
+      else ctl.stop();
+    };
+    window.addEventListener(VOICE_EVENT, on);
+    return () => {
+      window.removeEventListener(VOICE_EVENT, on);
+      ctl.dispose();
+    };
+  }, [info.nodeId]);
 
   // 重载 WebGL 渲染器：dispose 旧的 + 新建一个。锁定的 xterm/webgl beta 里，单改 options.theme
   // 不会让 WebGL 整屏按新主题重画(底色/已绘内容还是旧的)，重载渲染器才彻底生效——等价于"重开终端"。

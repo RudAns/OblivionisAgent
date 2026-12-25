@@ -172,6 +172,30 @@ FitAddon.proposeDimensions 拿 **父容器 computed height** 当可用高度（�
   默认开的"实验"开关等于全员上线。再想做，先查清新版 ConPTY 下回显/滚动坏在哪（可能与 portable-pty 的
   `PSEUDOCONSOLE_WIN32_INPUT_MODE`/RESIZE_QUIRK 标志或新版不再往 scrollback 推历史有关，**未验证**）。
 
+### C15. 会话语音热键 = 复用 claude 自带听写（2026-12-25 实测）
+- claude 有官方语音听写（`/voice`，走订阅账号的 Anthropic 转写，录音由 claude 进程自己做 → 与窗口激活无关、合规）。
+  **不支持中文**（支持韩/日/英等 20 种）；听写语言 = `language` 设置，它**同时决定回复语言**。
+- 只对绑了热键的会话起 claude 时加 `--settings ~/.oblivionis/voice-settings-<lang>.json`
+  （`{"language":..,"voice":{"enabled":true,"mode":"tap"}}`），不碰用户全局 settings；再追加系统提示「始终中文回复」。
+  实测：默认模型能压住、**haiku 压不住**（韩语提问照回韩语）。
+- tap 模式：输入框为空时 pushToTalk 键(默认空格)按一下=开始、再按一下=停止并（≥3 个词）自动发送。
+  App 直接往 PTY 写空格，所以不需要终端聚焦、窗口最小化也行（最小化时页面定时器实测不限速）。
+- **别盲发空格**：同一个键在不同画面下是 开始/停止/打空格/确认框操作。`voice.ts` 的 `readPrompt` 先读画面再决定：
+  输入框=两条 `─` 横线夹着的 `❯` 行；默认前景色=正式文字，显式灰色=占位提示/听写临时文字；`● REC` 在=真在录。
+  claude 改版若换了这些样式，表现为一直提示「没录音/没录上音」，来这里对。
+- 不足 3 个词 claude 不自动发、文字留在输入框 → 之后热键全失灵。控制器识别稳定后替用户补回车；
+  有确认框或用户在打字时绝不补（误按回车=替用户批准权限）。
+- 前台是**管理员权限**程序(如 PetitPlanet)时，普通进程的 `GetAsyncKeyState` 受 UIPI 限制，可能一按下就误报 Released
+  （推断，未用真键盘验证；模拟按键同样发不进去）。兜底：<300ms 松开=点按模式，再按一次才发送。
+- 真机 UI 自测法：`OBLIVIONIS_NO_SIDECAR=1` + 临时配置另起引擎(`OBLIVIONIS_CONFIG`、改 `bridge.wsPort`) +
+  `VITE_OBLIVIONIS_WS_PORT` + `tauri dev --config` 换 identifier + `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=…`
+  → 与正在用的 App 完全隔离，可用 CDP 点击/截图。
+- 全局热键（global-hotkey 0.8，`MOD_NOREPEAT` + `GetAsyncKeyState` 轮询）在 Windows 上按住只报一次 Pressed、
+  松开报 Released（`examples/hotkey_hold.rs` 模拟连发实测）。
+- 没有可用录音设备时 claude 报「Couldn't record: no audio tool found」（debug 日志：`Windows native recording unavailable`），
+  只有「立体声混音」不算。测试可装虚拟声卡（VB-CABLE）当麦克风。
+- claude 进程起来后改不了语音参数 → 绑定/改语言后终端要重开（App 会提示并给「重开终端」按钮）。
+
 ## D. Windows 专属
 
 ### D1. .bat/.cmd 必须 CRLF + 纯 ASCII

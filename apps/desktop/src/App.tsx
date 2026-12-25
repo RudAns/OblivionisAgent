@@ -48,6 +48,19 @@ import { BridgeClient } from "./bridge-client.js";
 import { FlowCanvas } from "./canvas/FlowCanvas.js";
 import { TranscriptPanel } from "./panels/TranscriptPanel.js";
 import { TerminalsHost, type TermInfo } from "./panels/TerminalsHost.js";
+import {
+  VOICE_KEYS_STORE,
+  VOICE_LANG_STORE,
+  VOICE_STATUS_EVENT,
+  VOICE_LANGS,
+  accelFromEvent,
+  accelProblem,
+  emitVoice,
+  loadVoiceKeys,
+  loadVoiceLang,
+  prettyAccel,
+  type VoiceStatus,
+} from "./voice.js";
 import { LogPanel, type LogLine } from "./panels/LogPanel.js";
 import { AuditPanel, type AuditItem } from "./panels/AuditPanel.js";
 import { InboxPanel } from "./panels/InboxPanel.js";
@@ -365,7 +378,14 @@ const WIN_MODE: "main" | "canvas" = (() => {
 })();
 
 function Inner() {
-  const client = useMemo(() => new BridgeClient(`ws://127.0.0.1:${DEFAULT_WS_PORT}`), []);
+  // 开发调试可用 VITE_OBLIVIONIS_WS_PORT 指向另一个(隔离的)引擎端口；正式版恒为 DEFAULT_WS_PORT
+  const client = useMemo(
+    () =>
+      new BridgeClient(
+        `ws://127.0.0.1:${(import.meta as { env?: Record<string, string | undefined> }).env?.VITE_OBLIVIONIS_WS_PORT || DEFAULT_WS_PORT}`,
+      ),
+    [],
+  );
   const rf = useReactFlow();
   const [config, setConfig] = useState<OblivionisConfig | null>(null);
   const [nodes, setNodes] = useNodesState<Node>([]);
@@ -1542,7 +1562,7 @@ function Inner() {
 
   // 「完成时提醒」：把独立的小人窗口移到主屏任务栏上方居中，显示并发事件让它播放弹出动画。
   // 任务栏精确按钮位置 Windows 无稳定 API，按用户建议用"主屏底部居中"的稳定方案。
-  const showMascot = useCallback(async (nodeId: string, label: string) => {
+  const showMascot = useCallback(async (nodeId: string, label: string, opts?: { text?: string; durationMs?: number }) => {
     if (!("__TAURI_INTERNALS__" in window)) return;
     try {
       const w = await WebviewWindow.getByLabel("mascot");
@@ -1562,11 +1582,216 @@ function Inner() {
         await w.setPosition(new LogicalPosition(x, y));
       }
       await w.show();
-      await tauriEmit("mascot-show", { nodeId, label, durationMs: mascotSec * 1000 });
+      await tauriEmit("mascot-show", {
+        nodeId,
+        label,
+        text: opts?.text,
+        durationMs: opts?.durationMs ?? mascotSec * 1000,
+      });
     } catch (e) {
       console.warn(`[cap] 小人弹窗失败: ${(e as Error)?.message ?? e}（窗口/能力问题，需重新部署）`);
     }
   }, [mascotSec]);
+
+  // ===== 会话语音热键（见 voice.ts）：按住热键说话、松开自动发送，App 在后台也能用 =====
+  const [voiceKeys, setVoiceKeys] = useState<Record<string, string>>(loadVoiceKeys); // nodeId → 全局热键
+  const [voiceLang, setVoiceLang] = useState<string>(loadVoiceLang);
+  useEffect(() => {
+    localStorage.setItem(VOICE_KEYS_STORE, JSON.stringify(voiceKeys));
+  }, [voiceKeys]);
+  useEffect(() => {
+    localStorage.setItem(VOICE_LANG_STORE, voiceLang);
+  }, [voiceLang]);
+  const [voiceBindFor, setVoiceBindFor] = useState<string | null>(null); // 正在给哪个会话绑热键(弹窗)
+  const [voiceCapture, setVoiceCapture] = useState(""); // 弹窗里刚按下的组合
+  // 提示条：注册失败 / 终端需重开才能用语音 等（App 在前台时看得到；后台时走桌面小人）
+  const [voiceNotice, setVoiceNotice] = useState<{ nodeId?: string; msg: string; reopen?: boolean } | null>(null);
+  useEffect(() => {
+    if (!voiceNotice || voiceNotice.reopen) return; // 带「重开终端」按钮的留着等用户处理
+    const h = window.setTimeout(() => setVoiceNotice(null), 6000);
+    return () => window.clearTimeout(h);
+  }, [voiceNotice]);
+  // 终端打开那一刻带没带语音参数(及语言)：claude 进程启动后改不了，绑定/改语言后要重开终端才生效
+  const voiceAtOpenRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    const m = voiceAtOpenRef.current;
+    for (const id of openedTerminals) if (!m.has(id)) m.set(id, voiceKeys[id] ? voiceLang : "");
+    for (const id of [...m.keys()]) if (!openedTerminals.includes(id)) m.delete(id);
+    // 只在开/关终端时记录；voiceKeys/voiceLang 变化不改已开终端的状态（它们的 claude 已经起了）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openedTerminals]);
+  // 单个终端重开(卸载→原位重挂)：claude --resume 重启、会话保留，用当前的语音参数
+  const reopenTerminal = useCallback((id: string) => {
+    let pos = -1;
+    setOpenedTerminals((o) => {
+      pos = o.indexOf(id);
+      return o.filter((x) => x !== id);
+    });
+    window.setTimeout(() => {
+      setOpenedTerminals((o) => {
+        if (o.includes(id)) return o;
+        const a = [...o];
+        a.splice(pos < 0 ? a.length : Math.min(pos, a.length), 0, id);
+        return a;
+      });
+    }, 80);
+  }, []);
+  // 热键按下/松开的处理(每次渲染刷新，注册的回调经 ref 调到最新状态)
+  const voiceHeldRef = useRef<Map<string, number>>(new Map()); // nodeId → 按下时刻
+  // 点按模式：<300ms 就"松开"的当成点一下开始、再点一下发送。除了方便短按，更是兜底——前台是管理员权限的程序
+  // (如游戏)时 GetAsyncKeyState 受 UIPI 限制读不到按键，底层会一按下就误报松开。
+  const voiceToggleRef = useRef<Set<string>>(new Set());
+  const voiceHandlerRef = useRef<(nodeId: string, state: string) => void>(() => {});
+  voiceHandlerRef.current = (nodeId, state) => {
+    const held = voiceHeldRef.current;
+    const n = nodes.find((x) => x.id === nodeId && x.type === "claude-session");
+    const label = ((n?.data as { label?: string } | undefined)?.label as string) || t("会话");
+    // App 在前台且正看着这个终端 → claude 自己底栏的 REC 就够了；否则用桌面小人提示
+    const watching = document.hasFocus() && tab === "terminal" && activeTerminal === nodeId;
+    const hint = (text: string, ms: number) => {
+      if (!watching) void showMascot(nodeId, label, { text, durationMs: ms });
+    };
+    if (state === "Pressed") {
+      if (held.has(nodeId)) return; // 防抖：按住期间不重复触发
+      if (voiceToggleRef.current.delete(nodeId)) {
+        emitVoice({ nodeId, phase: "stop" }); // 点按模式的第二下
+        return;
+      }
+      held.set(nodeId, performance.now());
+      if (!n) return;
+      if (!openedTerminals.includes(nodeId)) {
+        if (WIN_MODE !== "main") return;
+        openTerminalForNode(nodeId);
+        held.delete(nodeId); // 这次只负责拉起终端，松开时不发"停止"
+        hint(t("🎙 {0}：终端启动中，几秒后再按住说话", label), 4000);
+        return;
+      }
+      if (voiceAtOpenRef.current.get(nodeId) !== voiceLang) {
+        held.delete(nodeId);
+        const msg = t("「{0}」的终端是在绑定语音热键之前打开的（或改过听写语言），重开一次终端才能用语音", label);
+        setVoiceNotice({ nodeId, msg, reopen: true });
+        hint(t("🎙 {0}：需要重开终端才能用语音，回 App 点「重开终端」", label), 5000);
+        return;
+      }
+      emitVoice({ nodeId, phase: "start" }); // 提示由 VOICE_STATUS_EVENT 按实际结果给
+    } else if (state === "Released") {
+      const at = held.get(nodeId);
+      if (at === undefined) return;
+      held.delete(nodeId);
+      if (performance.now() - at < 300) voiceToggleRef.current.add(nodeId);
+      else emitVoice({ nodeId, phase: "stop" });
+    }
+  };
+  const voiceStatusRef = useRef<(nodeId: string, s: VoiceStatus) => void>(() => {});
+  voiceStatusRef.current = (nodeId, status) => {
+    const n = nodes.find((x) => x.id === nodeId);
+    const label = ((n?.data as { label?: string } | undefined)?.label as string) || t("会话");
+    const ok = status === "listening" || status === "processing" || status === "sent";
+    const toggled = voiceToggleRef.current.has(nodeId);
+    if (status !== "listening") voiceToggleRef.current.delete(nodeId); // 没录上/已结束 → 下一次按键重新算开始
+    const text = {
+      listening: toggled ? t("🎙 {0}：正在听…再按一次发送", label) : t("🎙 {0}：正在听…松开发送", label),
+      processing: t("✍️ {0}：识别中，自动发送", label),
+      sent: t("📨 {0}：已发送", label),
+      draft: t("⚠ {0}：没录音——输入框里还有没发出去的文字，先发送或清空", label),
+      blocked: t("⚠ {0}：没录音——claude 正在等你确认，或还没准备好", label),
+      norec: t("⚠ {0}：没录上音，检查麦克风", label),
+      nospeech: t("⚠ {0}：没听到说话内容", label),
+      kept: t("⚠ {0}：识别好了但没发送，文字留在输入框里", label),
+    }[status];
+    if (document.hasFocus()) {
+      // App 在前台：成功状态 claude 自己底栏就有；只把没成的原因说出来
+      if (!ok) setVoiceNotice({ msg: text });
+      else setVoiceNotice((v) => (v && !v.reopen ? null : v));
+      return;
+    }
+    void showMascot(nodeId, label, { text, durationMs: status === "listening" ? 30000 : ok ? 2500 : 5000 });
+  };
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ nodeId: string; status: VoiceStatus }>).detail;
+      voiceStatusRef.current(d.nodeId, d.status);
+    };
+    window.addEventListener(VOICE_STATUS_EVENT, on);
+    return () => window.removeEventListener(VOICE_STATUS_EVENT, on);
+  }, []);
+  // 注册全局热键（只在主窗：终端在主窗）。注册/注销串行化，避免改绑时新注册被旧的注销冲掉。
+  const voiceChainRef = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window) || WIN_MODE !== "main") return;
+    const entries = Object.entries(voiceKeys).filter(([, k]) => !!k);
+    if (!entries.length) return;
+    const done: string[] = [];
+    voiceChainRef.current = voiceChainRef.current.then(async () => {
+      const gs = await import("@tauri-apps/plugin-global-shortcut");
+      const failed: string[] = [];
+      for (const [nodeId, key] of entries) {
+        try {
+          if (await gs.isRegistered(key)) await gs.unregister(key);
+          await gs.register(key, (e) => voiceHandlerRef.current(nodeId, e.state));
+          done.push(key);
+        } catch {
+          failed.push(prettyAccel(key));
+        }
+      }
+      if (failed.length)
+        setVoiceNotice({ msg: t("语音热键注册失败（可能被别的软件占用）：{0}", failed.join("、")) });
+    });
+    return () => {
+      voiceChainRef.current = voiceChainRef.current.then(async () => {
+        const gs = await import("@tauri-apps/plugin-global-shortcut");
+        for (const k of done) await gs.unregister(k).catch(() => {});
+      });
+      voiceHeldRef.current.clear();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceKeys]);
+  // 绑定弹窗：捕获按键组合
+  useEffect(() => {
+    if (!voiceBindFor) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        setVoiceBindFor(null);
+        return;
+      }
+      const a = accelFromEvent(e);
+      if (a) setVoiceCapture(a);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [voiceBindFor]);
+  const voiceCaptureProblem = (() => {
+    if (!voiceCapture) return null;
+    const p = accelProblem(voiceCapture);
+    if (p) return t(p);
+    const other = Object.entries(voiceKeys).find(([id, k]) => k === voiceCapture && id !== voiceBindFor);
+    if (other) {
+      const on = nodes.find((x) => x.id === other[0]);
+      return t("已绑给会话「{0}」", ((on?.data as { label?: string } | undefined)?.label as string) || other[0]);
+    }
+    if (hotkeyEnabled && hotkeyKey.trim().toLowerCase().replace("commandorcontrol", "ctrl") === voiceCapture.toLowerCase())
+      return t("和「全局唤起热键」冲突");
+    return null;
+  })();
+  const saveVoiceBind = (accel: string | null) => {
+    const id = voiceBindFor;
+    if (!id) return;
+    setVoiceKeys((m) => {
+      const next = { ...m };
+      if (accel) next[id] = accel;
+      else delete next[id];
+      return next;
+    });
+    setVoiceBindFor(null);
+    // 终端已开着且启动时没带(同样的)语音参数 → 提示重开
+    if (accel && openedTerminals.includes(id) && voiceAtOpenRef.current.get(id) !== voiceLang) {
+      const on = nodes.find((x) => x.id === id);
+      const label = ((on?.data as { label?: string } | undefined)?.label as string) || t("会话");
+      setVoiceNotice({ nodeId: id, msg: t("「{0}」的终端已经开着，重开一次才能用语音（会话保留）", label), reopen: true });
+    }
+  };
 
   // 画布窗里双击/右键「打开终端」→ 主窗聚焦并打开
   useEffect(() => {
@@ -1954,6 +2179,7 @@ function Inner() {
           termIds.current.get(id) ||
           "",
         forkFrom: (d.forkFrom as string) || undefined,
+        voice: voiceKeys[id] ? voiceLang : undefined,
       } as TermInfo;
     })
     .filter((x): x is TermInfo => x !== null);
@@ -2254,6 +2480,25 @@ function Inner() {
           openedTerminals={openedTerminals}
           termRunning={termRunning}
           unseenDone={unseenDone}
+          voiceKeys={voiceKeys}
+          onVoiceBind={
+            WIN_MODE === "main"
+              ? (id) => {
+                  setVoiceCapture(voiceKeys[id] ?? "");
+                  setVoiceBindFor(id);
+                }
+              : undefined
+          }
+          onVoiceUnbind={
+            WIN_MODE === "main"
+              ? (id) =>
+                  setVoiceKeys((m) => {
+                    const next = { ...m };
+                    delete next[id];
+                    return next;
+                  })
+              : undefined
+          }
           onReorder={(dragId, dropId, after) =>
             setNodes((ns) => {
               const from = ns.findIndex((n) => n.id === dragId);
@@ -2617,6 +2862,18 @@ function Inner() {
                 {t("拖动调整所有终端字号；终端里也可 Ctrl + +/− 调整、Ctrl+0 复位。")}
               </div>
 
+              <div className="settings-label" style={{ marginTop: 16 }}>{t("🎙 会话语音热键 · 听写语言")}</div>
+              <select value={voiceLang} onChange={(e) => setVoiceLang(e.target.value)} style={{ width: "100%" }}>
+                {VOICE_LANGS.map(([code, label]) => (
+                  <option key={code} value={code}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <div className="hint" style={{ marginTop: 6 }}>
+                {t("在左侧会话卡片上点右键 →「绑定语音热键」：按住说话、松开自动发送，App 在后台也能用。用的是 claude 自带的语音听写（走你的订阅账号，需要麦克风），它不支持中文，所以这里选一种你会说的语言；claude 仍用中文回复。改语言后已开的终端要重开才生效。")}
+              </div>
+
               <div className="settings-label" style={{ marginTop: 16 }}>{t("全局唤起热键（默认关）")}</div>
               <div className="seg">
                 {(
@@ -2716,6 +2973,69 @@ function Inner() {
                 {t("当前 v{0} · 启动时与每 5 小时自动检查一次", appVer?.version ?? "—")}
               </div>
             </div>
+          </div>
+        )}
+
+        {/* 会话语音热键：绑定弹窗（按下组合键即录入） */}
+        {voiceBindFor &&
+          createPortal(
+            <div
+              className="node-modal-backdrop"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setVoiceBindFor(null);
+              }}
+            >
+              <div className="popup node-modal voice-bind-box">
+                <div className="popup-head">
+                  <span className="pi-head-title">
+                    🎙 {t("语音热键 · {0}", ((nodes.find((x) => x.id === voiceBindFor)?.data as { label?: string } | undefined)?.label as string) || t("会话"))}
+                  </span>
+                  <button className="popup-x" onClick={() => setVoiceBindFor(null)} title={t("关闭")}>
+                    ×
+                  </button>
+                </div>
+                <div className="popup-body">
+                  <div className="hint">
+                    {t("按住热键说话，松开后由 claude 识别并自动发送到这个会话；也可以点一下开始、再点一下发送。App 在后台、最小化时也能用。")}
+                  </div>
+                  <div className={`voice-bind-key ${voiceCapture ? "" : "empty"}`}>
+                    {voiceCapture ? prettyAccel(voiceCapture) : t("现在按下要用的组合键（如 F8、Ctrl+Alt+K）")}
+                  </div>
+                  {voiceCaptureProblem && <div className="voice-bind-err">⚠ {voiceCaptureProblem}</div>}
+                  <div className="hint" style={{ marginBottom: 10 }}>
+                    {t("听写语言：{0}（claude 语音听写不支持中文；回复仍是中文）。需要麦克风。可在设置里改语言。", VOICE_LANGS.find(([c]) => c === voiceLang)?.[1] ?? voiceLang)}
+                  </div>
+                  <div className="fs-actions">
+                    <button
+                      className="primary"
+                      disabled={!voiceCapture || !!voiceCaptureProblem}
+                      onClick={() => saveVoiceBind(voiceCapture)}
+                    >
+                      {t("保存")}
+                    </button>
+                    {voiceKeys[voiceBindFor] && <button onClick={() => saveVoiceBind(null)}>{t("解除绑定")}</button>}
+                    <button onClick={() => setVoiceBindFor(null)}>{t("取消")}</button>
+                  </div>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )}
+        {voiceNotice && (
+          <div className="voice-notice">
+            <span>🎙 {voiceNotice.msg}</span>
+            {voiceNotice.reopen && voiceNotice.nodeId && openedTerminals.includes(voiceNotice.nodeId) && (
+              <button
+                className="primary"
+                onClick={() => {
+                  reopenTerminal(voiceNotice.nodeId!);
+                  setVoiceNotice(null);
+                }}
+              >
+                {t("重开终端")}
+              </button>
+            )}
+            <button onClick={() => setVoiceNotice(null)}>{t("知道了")}</button>
           </div>
         )}
 

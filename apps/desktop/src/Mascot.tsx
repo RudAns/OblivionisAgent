@@ -14,6 +14,8 @@ export function Mascot() {
   const t = useT();
   const [shown, setShown] = useState(false);
   const [label, setLabel] = useState("");
+  // 自定义气泡文字（语音热键的「正在听 / 识别中」提示用）；空 = 默认「✅ 完成啦 · 会话名」
+  const [text, setText] = useState("");
   const nodeRef = useRef<string | undefined>(undefined);
   const hideT = useRef<number | undefined>(undefined);
 
@@ -28,9 +30,10 @@ export function Mascot() {
     const hideWin = () => window.setTimeout(() => getCurrentWindow().hide().catch(() => {}), 400);
 
     let un: (() => void) | undefined;
-    listen<{ nodeId?: string; label?: string; durationMs?: number }>("mascot-show", (e) => {
+    listen<{ nodeId?: string; label?: string; text?: string; durationMs?: number }>("mascot-show", (e) => {
       nodeRef.current = e.payload?.nodeId;
       setLabel(e.payload?.label ?? "");
+      setText(e.payload?.text ?? "");
       setShown(true);
       if (hideT.current) window.clearTimeout(hideT.current);
       // 停留时长由主窗口经事件传来(秒×1000)，缺省 4.8s；夹紧到 1.5~30s
@@ -56,7 +59,7 @@ export function Mascot() {
 
   return (
     <div className={`mascot ${shown ? "in" : "out"}`} onClick={onClick} title={t("点我回到完成的会话")}>
-      <div className="mascot-bubble">✅ {t("完成啦")}{label ? ` · ${label}` : ""}</div>
+      <div className="mascot-bubble">{text || <>✅ {t("完成啦")}{label ? ` · ${label}` : ""}</>}</div>
       <img className="mascot-gif" src={completeGif} alt={t("完成")} draggable={false} />
     </div>
   );

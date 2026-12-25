@@ -317,6 +317,31 @@ fn resolve_terminal_skills(sid: &str) -> Option<String> {
     }
 }
 
+/// 语音热键：给这个终端的 claude 打开 tap 模式听写(按一下开始、再按一下停止并发送)。
+/// claude 的听写语言跟 `language` 设置共用，且**不支持中文**(官方支持 20 种，含韩/日/英)；
+/// 用 `--settings <文件>` 只作用于本进程，不改用户全局 ~/.claude/settings.json。
+/// `language` 同时决定回复语言 → 另追加一句系统提示把回复拉回中文(实测默认模型能压住，haiku 压不住)。
+/// 返回 (settings 文件路径, 追加的系统提示)。lang 非法/写文件失败 → None(终端照常起，只是没有语音)。
+fn voice_launch(lang: &str) -> Option<(String, String)> {
+    let lang = lang.trim().to_ascii_lowercase();
+    if lang.is_empty() || lang.len() > 24 || !lang.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+        return None;
+    }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let dir = std::path::Path::new(&home).join(".oblivionis");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("voice-settings-{lang}.json"));
+    let body = serde_json::json!({ "language": lang, "voice": { "enabled": true, "mode": "tap" } });
+    std::fs::write(&path, body.to_string()).ok()?;
+    let prompt = format!(
+        "IMPORTANT: The user dictates by voice in {lang} only because Chinese dictation is unavailable. \
+Ignore the response-language setting and ALWAYS reply in Simplified Chinese (简体中文), even when the user's message is in {lang}, \
+unless the user explicitly asks for another language."
+    );
+    Some((path.to_string_lossy().into_owned(), prompt))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pty_open_blocking(
     app: tauri::AppHandle,
     cwd: String,
@@ -325,6 +350,7 @@ fn pty_open_blocking(
     fork_from: Option<String>,
     cols: u16,
     rows: u16,
+    voice_lang: Option<String>,
 ) -> Result<String, String> {
     let state = app.state::<PtyState>();
     let pty_system = native_pty_system();
@@ -355,9 +381,19 @@ fn pty_open_blocking(
     }
     // 终端(base)也吃连在本会话「技能口」上的技能(渐进式指针，单行)——让你在终端里也按技能做事。
     // 只技能、不碰人格/护栏(终端保持干净的原则只对人格/护栏)。
+    let voice = voice_lang.as_deref().and_then(voice_launch);
+    let mut append_parts: Vec<String> = Vec::new();
     if let Some(append) = resolve_terminal_skills(&sid) {
+        append_parts.push(append);
+    }
+    if let Some((settings, prompt)) = voice {
+        claude_args.push("--settings".to_string());
+        claude_args.push(settings);
+        append_parts.push(prompt);
+    }
+    if !append_parts.is_empty() {
         claude_args.push("--append-system-prompt".to_string());
-        claude_args.push(append);
+        claude_args.push(append_parts.join("  ｜  "));
     }
 
     // Windows 上 claude 多为 .cmd，用 cmd.exe(完整路径) /c 包一层最稳；posix 直接起。
@@ -1352,6 +1388,7 @@ async fn off_main<T: Send + 'static>(
 
 /// 打开终端：查会话文件(可能扫全部 project 目录)、读 config 解析技能、起 cmd/claude —— 都放后台线程。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn pty_open(
     app: tauri::AppHandle,
     cwd: String,
@@ -1360,8 +1397,9 @@ async fn pty_open(
     fork_from: Option<String>,
     cols: u16,
     rows: u16,
+    voice_lang: Option<String>,
 ) -> Result<String, String> {
-    off_main("pty_open", move || pty_open_blocking(app, cwd, bin, sid, fork_from, cols, rows)).await?
+    off_main("pty_open", move || pty_open_blocking(app, cwd, bin, sid, fork_from, cols, rows, voice_lang)).await?
 }
 
 /// 前端卡顿探针上报：JS 事件循环停顿 / longtask，写进同一个 ui-slow.log。
