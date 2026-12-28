@@ -3114,6 +3114,18 @@ button.primary {
   background: #0d0f13;
   border: 1px solid rgba(255, 255, 255, 0.18);
 }
+.tic-doc {
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
 .tic-meta {
   display: flex;
   flex-direction: column;
@@ -3835,6 +3847,15 @@ button.primary {
   height: 100vh;
   background: var(--panel);
   color: var(--text);
+}
+.docwin > .md-main-h {
+  flex-shrink: 0;
+}
+.doc-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .md-render-wrap {
   flex: 1;

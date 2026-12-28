@@ -1060,6 +1060,55 @@ fn open_md_viewer(app: tauri::AppHandle) -> Result<(), String> {
     }
 }
 
+/// 单文档窗口：一个 md/html 一个窗口(没有左侧列表)，同一文件已开着就聚焦。关闭即销毁。
+/// ⚠️ 必须是 async 命令：Windows 上在同步命令里建窗口会死锁(WebView2 要主线程配合)。
+/// 权限见 capabilities/doc.json——只给最基本的，这类窗口会显示别人写的 html。
+#[tauri::command]
+async fn open_doc_window(app: tauri::AppHandle, path: String, base: String, dark: bool) -> Result<(), String> {
+    use std::hash::{Hash, Hasher};
+    let full = files::resolve(&path, &base).to_string_lossy().replace('/', "\\");
+    if full.starts_with("\\\\") {
+        return Err("不支持网络路径".into()); // 碰一下 UNC 就会把 Windows 凭据哈希发出去
+    }
+    let full = files::explorer_path(std::path::Path::new(&full));
+    if doc_kind(&full.to_lowercase()).is_none() {
+        return Err("只支持 .md / .html".into());
+    }
+    let p = std::path::PathBuf::from(&full);
+    if !off_main("open_doc_window", move || p.is_file()).await? {
+        return Err("文件不存在".into());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    norm_path(&full).hash(&mut h);
+    let label = format!("doc-{:016x}", h.finish());
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let title = full.rsplit('\\').next().unwrap_or(&full).to_string();
+    let bg = if dark { (0x10, 0x12, 0x16) } else { (0xfc, 0xfb, 0xf9) };
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title(title)
+        .inner_size(980.0, 860.0)
+        .min_inner_size(420.0, 320.0)
+        .background_color(tauri::window::Color(bg.0, bg.1, bg.2, 255))
+        .initialization_script(format!("window.__OBL_DOC__={}", serde_json::Value::from(full)))
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 文档修改时间(ms)：单文档窗口据此自动刷新。
+#[tauri::command]
+async fn doc_mtime(path: String) -> Result<u64, String> {
+    off_main("doc_mtime", move || {
+        let m = std::fs::metadata(&path).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        Ok(m.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
+    })
+    .await?
+}
+
 /// 打开/聚焦「节点编排」独立窗口（同 mdviewer：常驻、点关闭=隐藏，所以这里 get 一定拿得到）。
 /// 节点画布从主视图右侧面板挪出来单开一窗，主视图让给终端 + 欢迎页，不再来回切。
 #[tauri::command]
@@ -1530,12 +1579,14 @@ async fn clipboard_files() -> Result<Vec<String>, String> {
     off_main("clipboard_files", files::clipboard_files).await?
 }
 
-/// 把图片文件本身复制到剪贴板(粘到飞书等保留 GIF 动画)。
+/// 把图片/文档文件本身复制到剪贴板(粘到飞书等保留 GIF 动画)。
 #[tauri::command]
-async fn copy_image_file(path: String, base: String) -> Result<(), String> {
-    off_main("copy_image_file", move || {
+async fn copy_file(path: String, base: String) -> Result<(), String> {
+    off_main("copy_file", move || {
         let full = files::resolve(&path, &base);
-        image_mime(&full)?;
+        if doc_kind(&full.to_string_lossy().to_lowercase()).is_none() {
+            image_mime(&full)?;
+        }
         if !full.is_file() {
             return Err("文件不存在".into());
         }
@@ -1570,7 +1621,8 @@ pub fn run() {
             pty_open, pty_write, pty_resize, pty_close, save_paste_image, open_path,
             context_estimate, claude_stats, claude_status, app_version, set_feishu_secret, has_feishu_secret,
             reports_dir, open_md_viewer, open_canvas_window, session_dirs, list_md_files, read_md, read_file_b64,
-            write_text_file, log_ui_stall, reveal_path, read_image_bytes, resolve_paths, clipboard_files, copy_image_file
+            write_text_file, log_ui_stall, reveal_path, read_image_bytes, resolve_paths, clipboard_files, copy_file,
+            open_doc_window, doc_mtime
         ])
         .setup(|app| {
             spawn_main_thread_watchdog(app.handle().clone());

@@ -12,6 +12,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { usePointerReorder } from "../usePointerReorder.js";
 import { useT } from "../i18n/index.js";
+import { DOC_RE, openDocWindow } from "./DocWindow.js";
 import { VOICE_EVENT, VOICE_STATUS_EVENT, createVoiceController, readPrompt, type VoiceEventDetail } from "../voice.js";
 
 /** 终端配色：深色(GitHub Dark Dimmed 系) / 浅色(GitHub Light 系)。切主题时整套替换。 */
@@ -89,9 +90,9 @@ function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** 贴图缩略图芯片（我们自己的 IDE 风格预览：缩略图 + 文件名 + 尺寸，可点击放大/删除） */
+/** 输入框上方的附件芯片：图片=缩略图+尺寸(点击放大)；md/html=图标+类型(点击用独立窗口打开) */
 interface ImgChip {
-  url: string; // blob URL（缩略图/放大用）
+  url: string; // blob URL（缩略图/放大用）；文档没有，为空
   name: string;
   w: number;
   h: number;
@@ -168,7 +169,7 @@ function TerminalView({
   const [zoomChip, setZoomChip] = useState<ImgChip | null>(null);
   // 终端里图片路径的悬停缩略图(url 空=加载中，err=读取失败)
   const [hoverImg, setHoverImg] = useState<{ url: string; x: number; y: number; err?: string } | null>(null);
-  // 图片预览的右键菜单(放大图 / 缩略图芯片 / 终端里的图片路径)
+  // 图片/文档的右键菜单(放大图 / 芯片 / 终端里的路径)
   const [imgMenu, setImgMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const [tip, setTip] = useState<{ text: string; bad: boolean } | null>(null); // 右下角小提示
   const [dropOver, setDropOver] = useState(false); // 正拖着文件悬在终端上
@@ -181,15 +182,18 @@ function TerminalView({
     e.preventDefault();
     e.stopPropagation();
     setHoverImg(null);
-    setImgMenu({ x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 140), path });
+    setImgMenu({ x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 170), path });
   };
-  const runImgMenu = (cmd: "copy_image_file" | "open_path" | "reveal_path") => {
+  const openDoc = (path: string) => {
+    openDocWindow(path, info.cwd || "").catch((e) => setTip({ text: `${baseName(path)}：${String(e)}`, bad: true }));
+  };
+  const runImgMenu = (cmd: "copy_file" | "open_path" | "reveal_path") => {
     const path = imgMenu?.path;
     setImgMenu(null);
     termRef.current?.focus();
     if (!path) return;
     invoke(cmd, { path, base: info.cwd || "" }).then(
-      () => cmd === "copy_image_file" && setTip({ text: tr("已复制 {0}", baseName(path)), bad: false }),
+      () => cmd === "copy_file" && setTip({ text: tr("已复制 {0}", baseName(path)), bad: false }),
       (e) => setTip({ text: String(e), bad: true }),
     );
   };
@@ -327,7 +331,7 @@ function TerminalView({
     let ptyId: string | null = null;
     let disposed = false;
     let hoverSeq = 0;
-    let hoverPath = ""; // 鼠标正悬停着的图片路径
+    let hoverPath = ""; // 鼠标正悬停着的图片/文档路径(右键菜单用)
     let hideTimer = 0;
     let disposeImg = () => {};
     const unlisteners: UnlistenFn[] = [];
@@ -412,12 +416,13 @@ function TerminalView({
       return false;
     };
 
-    // 把文件/文件夹路径写进 claude 输入框(它据此用 Read 读)；图片另挂缩略图芯片。
+    // 把文件/文件夹路径写进 claude 输入框(它据此用 Read 读)；图片和 md/html 另挂芯片。
     const insertFiles = async (paths: string[]) => {
       const id = ptyIdRef.current;
       if (!id || !paths.length) return;
       await invoke("pty_write", { id, data: paths.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ") + " " });
       for (const path of paths) {
+        if (DOC_RE.test(path)) addChip({ url: "", name: baseName(path), w: 0, h: 0, path });
         if (!IMG_RE.test(path)) continue;
         try {
           const url = await loadImageBlob(path, "");
@@ -745,7 +750,7 @@ function TerminalView({
         term.clearSelection();
         return;
       }
-      // 正悬停在图片路径上(缩略图已弹出)：右键是对这张图操作，不是粘贴
+      // 正悬停在图片/文档路径上：右键是对这个文件操作，不是粘贴
       if (hoverPath) {
         const path = hoverPath;
         hideHover();
@@ -824,7 +829,7 @@ function TerminalView({
     };
     term.textarea?.addEventListener("keydown", onImeKeydown, true);
 
-    // 可点击路径：.md 点击→VSCode 打开、.html 点击→浏览器打开、图片→悬停出缩略图 / 点击在 App 内放大。
+    // 可点击路径：md/html 点击→内置的单文档窗口、图片→悬停出缩略图 / 点击在 App 内放大；两者右键都有菜单。
     // claude 不会往终端里"画"图，只打印图片路径(如截图对比 cow-compare.png)——在这层识别路径给预览，
     // 不依赖 Sixel/iTerm2 图片协议，也不怕 ConPTY 吞转义序列。
     // 目录没有扩展名、文件名可能带空格/中文 → 光靠正则认不出，盘符开头的交给 Rust 问文件系统(resolve_paths)。
@@ -942,6 +947,7 @@ function TerminalView({
     const makeLink = (h: Hit): ILink => {
       const path = h.text;
       const isImg = IMG_RE.test(path);
+      const isDoc = DOC_RE.test(path);
       const fail = (e: unknown) => setTip({ text: `${baseName(path) || path}：${String(e)}`, bad: true });
       return {
         range: { start: h.start, end: h.end },
@@ -955,11 +961,13 @@ function TerminalView({
                 setZoomChip({ url, name: baseName(path), w: 0, h: 0, path });
               })
               .catch(fail);
+          } else if (isDoc) {
+            openDocWindow(path, info.cwd || "").catch(fail);
           } else {
             void invoke("open_path", { path, base: info.cwd || "" }).catch(fail);
           }
         },
-        hover: isImg
+        hover: isImg || isDoc
           ? (ev: MouseEvent) => {
               // claude 每重绘一帧(动画/吐字)，xterm 都会对鼠标下的链接先 leave 再 hover。
               // 同一张图就当没离开过，否则大图永远等不到读完、缩略图还会狂闪
@@ -969,6 +977,7 @@ function TerminalView({
               const x = ev.clientX;
               const y = ev.clientY;
               hoverPath = path;
+              if (isDoc) return setHoverImg(null);
               const slow = window.setTimeout(() => seq === hoverSeq && setHoverImg({ url: "", x, y }), 250);
               void loadImg(path)
                 .then((url) => seq === hoverSeq && setHoverImg({ url, x, y }))
@@ -976,7 +985,7 @@ function TerminalView({
                 .finally(() => window.clearTimeout(slow));
             }
           : undefined,
-        leave: isImg
+        leave: isImg || isDoc
           ? () => {
               window.clearTimeout(hideTimer);
               hideTimer = window.setTimeout(hideHover, 120);
@@ -1432,15 +1441,16 @@ function TerminalView({
             <button
               className="term-img-chip"
               key={i}
-              title={`${c.name}  ${c.w}×${c.h} · ${tr("点击放大")}`}
-              onClick={() => setZoomChip(c)}
+              title={c.url ? `${c.name}  ${c.w}×${c.h} · ${tr("点击放大")}` : `${c.path} · ${tr("点击查看")}`}
+              style={c.url ? undefined : { cursor: "pointer" }}
+              onClick={() => (c.url ? setZoomChip(c) : openDoc(c.path))}
               onContextMenu={(e) => openImgMenu(e, c.path)}
             >
-              <img src={c.url} alt="" />
+              {c.url ? <img src={c.url} alt="" /> : <span className="tic-doc">{/\.html?$/i.test(c.path) ? "🌐" : "📄"}</span>}
               <span className="tic-meta">
                 <span className="tic-name">{c.name}</span>
                 <span className="tic-dim">
-                  {c.w}×{c.h}
+                  {c.url ? `${c.w}×${c.h}` : `${/\.html?$/i.test(c.path) ? "HTML" : "MD"} · ${tr("点击查看")}`}
                 </span>
               </span>
               <span
@@ -1495,8 +1505,19 @@ function TerminalView({
           }}
         >
           <div className="ctx-menu" style={{ left: imgMenu.x, top: imgMenu.y }} onClick={(e) => e.stopPropagation()}>
-            <button className="ctx-item" onClick={() => runImgMenu("copy_image_file")}>
-              {/\.gif$/i.test(imgMenu.path) ? tr("复制 GIF") : tr("复制图片")}
+            {DOC_RE.test(imgMenu.path) && (
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  setImgMenu(null);
+                  openDoc(imgMenu.path);
+                }}
+              >
+                {tr("单独窗口打开")}
+              </button>
+            )}
+            <button className="ctx-item" onClick={() => runImgMenu("copy_file")}>
+              {DOC_RE.test(imgMenu.path) ? tr("复制文件") : /\.gif$/i.test(imgMenu.path) ? tr("复制 GIF") : tr("复制图片")}
             </button>
             <button className="ctx-item" onClick={() => runImgMenu("open_path")}>
               {tr("用默认程序打开")}

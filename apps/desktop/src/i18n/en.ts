@@ -426,6 +426,9 @@ export const EN: Record<string, string> = {
   "复制图片": "Copy image",
   "用默认程序打开": "Open with default app",
   "在文件夹中显示": "Show in folder",
+  "单独窗口打开": "Open in its own window",
+  "复制文件": "Copy file",
+  "点击查看": "click to view",
   "已复制 {0}": "Copied {0}",
   "图片打不开：": "Can't open image: ",
   "真实终端仅在桌面应用中可用（浏览器开发版不支持）。":

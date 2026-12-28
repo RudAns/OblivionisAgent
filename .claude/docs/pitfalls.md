@@ -205,6 +205,14 @@ FitAddon.proposeDimensions 拿 **父容器 computed height** 当可用高度（�
 - 复制 GIF 必须把**文件**放进剪贴板；复制成位图只剩一帧。
 - explorer.exe 的参数：正斜杠、`"…\"` 结尾会不报错地打开「文档」；逗号在引号外会被当分隔符 → 统一走 `files::explorer_open`。
 
+### C17. 单文档窗口 `doc-*`（2026-12-28 实测）
+- 建窗口的命令必须是 `async fn`：Windows 上同步命令里 `WebviewWindowBuilder::build` 会死锁。
+- **WebView2 会把 Tauri 的初始化脚本注入所有 iframe**（`for_main_frame_only` 在 Windows 无效）：沙箱里的 html 脚本
+  看得到 `__TAURI_INTERNALS__`、也能截到 invoke key。真正挡住它的是「没有同源身份」——请求的 Origin 是 `null`，Tauri 拒收；
+  iframe 的 postMessage 也到不了主通道(实测 4 种写文件攻击全失败)。所以 iframe 只能给 `allow-scripts`，
+  **绝不能同时给 `allow-same-origin`**。
+- 沙箱里 `localStorage` 一碰就抛错，会让整段脚本挂掉 → `DocWindow.tsx` 注入内存版垫片；页内锚点/链接也由垫片接管。
+
 ## D. Windows 专属
 
 ### D1. .bat/.cmd 必须 CRLF + 纯 ASCII

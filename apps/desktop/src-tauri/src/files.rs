@@ -15,7 +15,7 @@ pub fn resolve(path: &str, base: &str) -> PathBuf {
 
 /// 整理成 explorer 认得的样子：反斜杠、去掉 `.`/`..` 和末尾分隔符。
 /// explorer 不认正斜杠和末尾带引号的反斜杠——会不报错地打开「文档」。
-fn explorer_path(p: &Path) -> String {
+pub fn explorer_path(p: &Path) -> String {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {

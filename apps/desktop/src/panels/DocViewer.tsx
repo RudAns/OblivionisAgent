@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import { useT } from "../i18n/index.js";
+import { openDocWindow } from "./DocWindow.js";
 
 function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -35,7 +36,7 @@ interface DirEntry extends SessionDir {
   kind: "project" | "public";
 }
 
-function baseName(p: string): string {
+export function baseName(p: string): string {
   const cleaned = p.replace(/[\\/]+$/, "");
   const parts = cleaned.split(/[\\/]/);
   return parts[parts.length - 1] || cleaned;
@@ -84,7 +85,7 @@ function buildTree(files: DocFile[]): TreeDir {
 }
 
 /** 复制文本到剪贴板：webview 优先 navigator.clipboard，失败回退 execCommand。 */
-async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -135,6 +136,47 @@ function MdImage({ src, alt, baseDir }: { src: string; alt: string; baseDir: str
     );
   if (!url) return <span className="md-img-chip">🖼 …</span>;
   return <img src={url} alt={alt} />;
+}
+
+/** 跟随主窗主题（localStorage 共享同源） */
+export function applyStoredTheme() {
+  const stored = localStorage.getItem("oblivionis-theme") || "dark";
+  const resolved =
+    stored === "system" ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : stored;
+  document.documentElement.setAttribute("data-theme", resolved);
+}
+
+/** Markdown 正文（文档查看器 / 单文档窗口共用）。dir = 文件所在目录，解析相对路径图片用。 */
+export function MdBody({ content, dir, onLink }: { content: string; dir: string; onLink: (href: string) => void }) {
+  const linkRef = useRef(onLink);
+  linkRef.current = onLink;
+  // 必须稳定：每次渲染都换新组件类型会让 React 重挂所有图片(闪一下、重读一遍)
+  const components = useMemo<Components>(
+    () => ({
+      a: ({ href, children }) => (
+        <a
+          href={href}
+          onClick={(e) => {
+            e.preventDefault();
+            if (href) linkRef.current(href);
+          }}
+        >
+          {children}
+        </a>
+      ),
+      img: ({ src, alt }) => <MdImage src={String(src ?? "")} alt={alt ?? ""} baseDir={dir} />,
+    }),
+    [dir],
+  );
+  return (
+    <div className="md-render">
+      {/* rehypeRaw 让 md 里的内联 HTML 生效；紧跟 rehypeSanitize(GitHub 同款白名单)去掉 script/iframe/
+          on* 事件等——md 可能是访客让机器人写进 cwd 的，不净化 = 页面里跑任意脚本、调全部 Tauri 命令 */}
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]} components={components}>
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
 }
 
 /** 目录树渲染（递归）。 */
@@ -207,17 +249,7 @@ export function DocViewer() {
   const [loadingContent, setLoadingContent] = useState(false);
   const [contentErr, setContentErr] = useState<string | null>(null);
 
-  // 跟随主窗主题（localStorage 共享同源）
-  useEffect(() => {
-    const stored = localStorage.getItem("oblivionis-theme") || "dark";
-    const resolved =
-      stored === "system"
-        ? window.matchMedia("(prefers-color-scheme: dark)").matches
-          ? "dark"
-          : "light"
-        : stored;
-    document.documentElement.setAttribute("data-theme", resolved);
-  }, []);
+  useEffect(applyStoredTheme, []);
 
   const loadDirs = useCallback(async (): Promise<DirEntry[]> => {
     if (!inTauri()) return [];
@@ -360,25 +392,6 @@ export function DocViewer() {
     setMenu({ x: e.clientX, y: e.clientY, file: f });
   };
 
-  const mdComponents: Components = {
-    a({ href, children }) {
-      return (
-        <a
-          href={href}
-          onClick={(e) => {
-            e.preventDefault();
-            if (href) openExternal(href, fileDir);
-          }}
-        >
-          {children}
-        </a>
-      );
-    },
-    img({ src, alt }) {
-      return <MdImage src={String(src ?? "")} alt={alt ?? ""} baseDir={fileDir} />;
-    },
-  };
-
   if (!inTauri()) return <div className="panel-empty">{t("文档查看器仅在桌面应用中可用。")}</div>;
 
   return (
@@ -517,6 +530,9 @@ export function DocViewer() {
                 </span>
                 <span className="md-main-meta">{fmtSize(selFile.size)}</span>
                 <span className="md-actions">
+                  <button className="md-open" onClick={() => void openDocWindow(selFile.path, "").catch(() => {})}>
+                    {t("单独窗口打开")}
+                  </button>
                   <button className="md-open" onClick={() => copyPath(selFile.path)} title={selFile.path}>
                     {copiedTip ? t("已复制 ✓") : t("复制路径")}
                   </button>
@@ -537,13 +553,7 @@ export function DocViewer() {
                   <iframe className="md-html" sandbox="allow-same-origin" srcDoc={content} title={selFile.name} />
                 )}
                 {!loadingContent && !contentErr && selFile.ext === "md" && (
-                  <div className="md-render">
-                    {/* rehypeRaw 让 md 里的内联 HTML 生效；紧跟 rehypeSanitize(GitHub 同款白名单)去掉 script/iframe/
-                        on* 事件等——md 可能是访客让机器人写进 cwd 的，不净化 = 页面里跑任意脚本、调全部 Tauri 命令 */}
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]} components={mdComponents}>
-                      {content}
-                    </ReactMarkdown>
-                  </div>
+                  <MdBody content={content} dir={fileDir} onLink={(h) => openExternal(h, fileDir)} />
                 )}
               </div>
             </>
@@ -562,6 +572,15 @@ export function DocViewer() {
             }}
           >
             <div className="ctx-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
+              <button
+                className="ctx-item"
+                onClick={() => {
+                  void openDocWindow(menu.file.path, "").catch(() => {});
+                  setMenu(null);
+                }}
+              >
+                {t("单独窗口打开")}
+              </button>
               <button
                 className="ctx-item"
                 onClick={() => {

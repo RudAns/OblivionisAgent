@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.js";
 import { Mascot } from "./Mascot.js";
 import { DocViewer } from "./panels/DocViewer.js";
+import { DocWindow } from "./panels/DocWindow.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { LangProvider } from "./i18n/index.js";
 import "./styles.css";
@@ -83,6 +84,10 @@ root.render(
     ) : label === "mdviewer" ? (
       <ErrorBoundary>
         <DocViewer />
+      </ErrorBoundary>
+    ) : label.startsWith("doc-") ? (
+      <ErrorBoundary>
+        <DocWindow />
       </ErrorBoundary>
     ) : (
       <React.StrictMode>

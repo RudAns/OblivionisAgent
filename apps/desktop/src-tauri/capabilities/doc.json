@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "doc",
+  "description": "单文档窗口(动态创建)：只显示内容，不需要窗口控制/更新/执行程序等权限",
+  "windows": ["doc-*"],
+  "permissions": ["core:default"]
+}
