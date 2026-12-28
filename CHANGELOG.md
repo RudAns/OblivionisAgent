@@ -2,6 +2,11 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。日期格式 YYYY-MM-DD。
 
+## [Unreleased]
+
+### 🔒 安全
+- 升级/移除有已知安全公告的依赖（rustls、rustls-webpki、serde_json、url、cookie、quick-xml 升级；zip、chrono 移除），CI 的依赖安全检查恢复通过。
+
 ## [0.9.24] - 2026-12-28
 
 ### ✨ 新功能

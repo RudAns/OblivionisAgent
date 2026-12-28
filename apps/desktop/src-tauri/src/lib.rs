@@ -1363,6 +1363,20 @@ fn feishu_secret_for_bridge(cfg_path: Option<&str>) -> Option<String> {
 // ============================================================
 const SLOW_MS: u128 = 300;
 
+/// 本地时间 `YYYY-MM-DD HH:MM:SS.mmm`
+fn local_timestamp() -> String {
+    // SAFETY: SYSTEMTIME 全是 u16，零值合法；GetLocalTime 只往这个有效指针里写
+    let t = unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
 fn log_slow(name: &str, ms: u128) {
     if ms < SLOW_MS {
         return;
@@ -1376,7 +1390,7 @@ fn log_slow(name: &str, ms: u128) {
     if std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
     }
-    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let ts = local_timestamp();
     // 多个线程(后台命令/PTY 写线程/心跳)会同时写：加锁 + 一次写整行，否则行会互相穿插(实测出现过)
     static LOG_LOCK: Mutex<()> = Mutex::new(());
     let _g = LOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -1627,4 +1641,15 @@ fn spawn_bridge(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn timestamp_shape() {
+        let s = super::local_timestamp();
+        println!("{s}");
+        let shape: String = s.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+        assert_eq!(shape, "0000-00-00 00:00:00.000");
+    }
 }

@@ -20,7 +20,8 @@ tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
 # 自动更新：updater 下载/安装签名过的新版安装包；process 用于装完重启
-tauri-plugin-updater = "2"
+# 关掉默认的 zip 特性：我们的更新包是裸 .exe，用不到解压；zip 4.x 有多条安全公告且插件锁死 ^4
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-process = "2"
 # 原生文件/文件夹选择弹窗（会话节点选 cwd 用）
 tauri-plugin-dialog = "2"
@@ -28,10 +29,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portable-pty = "0.8"
 base64 = "0.22"
-# ui-slow.log 时间戳用本地时间
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# 剪贴板里的文件(CF_HDROP)读写，见 src/files.rs；版本与依赖树里已有的一致
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell"] }
+# 剪贴板里的文件(CF_HDROP)读写，见 src/files.rs；SystemInformation = ui-slow.log 的本地时间戳；版本与依赖树里已有的一致
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
 # 飞书 App Secret 存进 Windows 凭据管理器（不再明文落 config.json）
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
