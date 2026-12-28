@@ -8,6 +8,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { usePointerReorder } from "../usePointerReorder.js";
 import { useT } from "../i18n/index.js";
@@ -97,6 +98,26 @@ interface ImgChip {
   path: string; // 已写进 claude 输入的临时文件路径
 }
 
+const IMG_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+const IMG_MIME: Record<string, string> = { jpg: "image/jpeg", svg: "image/svg+xml" };
+const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+
+/** 读本地图片 → blob URL(用完要 revoke)。走原始字节而非 base64：录屏 GIF 常有几十 MB。 */
+async function loadImageBlob(path: string, base: string): Promise<string> {
+  const buf = await invoke<ArrayBuffer>("read_image_bytes", { path, base });
+  const ext = path.split(".").pop()!.toLowerCase();
+  return URL.createObjectURL(new Blob([buf], { type: IMG_MIME[ext] ?? `image/${ext}` }));
+}
+
+function imageSize(url: string): Promise<{ w: number; h: number }> {
+  return new Promise((res) => {
+    const im = new Image();
+    im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight });
+    im.onerror = () => res({ w: 0, h: 0 });
+    im.src = url;
+  });
+}
+
 /**
  * 单个持久化终端：只在挂载时创建一次 xterm + PTY；切到别的终端/标签只是隐藏(display:none)，
  * 不销毁、不关闭 PTY —— 所以会话状态一直保活。只有显式关闭(从父组件移除)才 dispose。
@@ -145,8 +166,33 @@ function TerminalView({
   const [searchText, setSearchText] = useState("");
   const [imgChips, setImgChips] = useState<ImgChip[]>([]);
   const [zoomChip, setZoomChip] = useState<ImgChip | null>(null);
-  // 终端里图片路径的悬停缩略图(err=读取失败时的提示)
+  // 终端里图片路径的悬停缩略图(url 空=加载中，err=读取失败)
   const [hoverImg, setHoverImg] = useState<{ url: string; x: number; y: number; err?: string } | null>(null);
+  // 图片预览的右键菜单(放大图 / 缩略图芯片 / 终端里的图片路径)
+  const [imgMenu, setImgMenu] = useState<{ x: number; y: number; path: string } | null>(null);
+  const [tip, setTip] = useState<{ text: string; bad: boolean } | null>(null); // 右下角小提示
+  const [dropOver, setDropOver] = useState(false); // 正拖着文件悬在终端上
+  useEffect(() => {
+    if (!tip) return;
+    const id = window.setTimeout(() => setTip(null), tip.bad ? 6000 : 2500);
+    return () => window.clearTimeout(id);
+  }, [tip]);
+  const openImgMenu = (e: { preventDefault: () => void; stopPropagation: () => void; clientX: number; clientY: number }, path: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setHoverImg(null);
+    setImgMenu({ x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 140), path });
+  };
+  const runImgMenu = (cmd: "copy_image_file" | "open_path" | "reveal_path") => {
+    const path = imgMenu?.path;
+    setImgMenu(null);
+    termRef.current?.focus();
+    if (!path) return;
+    invoke(cmd, { path, base: info.cwd || "" }).then(
+      () => cmd === "copy_image_file" && setTip({ text: tr("已复制 {0}", baseName(path)), bad: false }),
+      (e) => setTip({ text: String(e), bad: true }),
+    );
+  };
   const chipsRef = useRef<ImgChip[]>([]); // 给卸载时统一 revoke blob URL
   const addChip = (c: ImgChip) =>
     setImgChips((cs) => {
@@ -183,7 +229,7 @@ function TerminalView({
     const tick = () => {
       const txt = inputTextRef.current();
       // 只有"读到了输入框、但路径已不在其中"才清(=已发送/已删)；读不到(null)不动，避免误清
-      if (txt !== null && chipsRef.current.length && !chipsRef.current.some((c) => txt.includes(c.name))) {
+      if (txt !== null && chipsRef.current.length && !chipsRef.current.some((c) => txt.includes(c.name.replace(/\s+/g, "")))) {
         clearChipsRef.current();
       } else {
         setChipBottom(measureRef.current());
@@ -280,6 +326,10 @@ function TerminalView({
 
     let ptyId: string | null = null;
     let disposed = false;
+    let hoverSeq = 0;
+    let hoverPath = ""; // 鼠标正悬停着的图片路径
+    let hideTimer = 0;
+    let disposeImg = () => {};
     const unlisteners: UnlistenFn[] = [];
 
     const doPaste = () => {
@@ -352,13 +402,8 @@ function TerminalView({
           if (id && path) await invoke("pty_write", { id, data: path + " " });
           // 缩略图芯片：blob URL 直接显示，量取自然尺寸
           const url = URL.createObjectURL(blob);
-          const dim = await new Promise<{ w: number; h: number }>((res) => {
-            const im = new Image();
-            im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight });
-            im.onerror = () => res({ w: 0, h: 0 });
-            im.src = url;
-          });
-          addChip({ url, name: path.split(/[\\/]/).pop() || `image.${ext}`, w: dim.w, h: dim.h, path });
+          const dim = await imageSize(url);
+          addChip({ url, name: baseName(path), w: dim.w, h: dim.h, path });
           return true;
         }
       } catch {
@@ -366,6 +411,66 @@ function TerminalView({
       }
       return false;
     };
+
+    // 把文件/文件夹路径写进 claude 输入框(它据此用 Read 读)；图片另挂缩略图芯片。
+    const insertFiles = async (paths: string[]) => {
+      const id = ptyIdRef.current;
+      if (!id || !paths.length) return;
+      await invoke("pty_write", { id, data: paths.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ") + " " });
+      for (const path of paths) {
+        if (!IMG_RE.test(path)) continue;
+        try {
+          const url = await loadImageBlob(path, "");
+          const dim = await imageSize(url);
+          if (disposed) return URL.revokeObjectURL(url);
+          addChip({ url, name: baseName(path), w: dim.w, h: dim.h, path });
+        } catch {
+          /* 缩略图出不来不影响已写入的路径 */
+        }
+      }
+    };
+    // 粘贴文件(资源管理器/飞书里复制的)：网页剪贴板 API 拿不到真实路径，由 Rust 读 CF_HDROP。
+    // 返回 true=已处理(文件或图片)，false=交给文字粘贴。
+    const pasteFilesOrImage = async (): Promise<boolean> => {
+      const files = await invoke<string[]>("clipboard_files").catch(() => []);
+      if (!files.length) return tryPasteImage();
+      // 截图/聊天软件复制单张静态图时会同时给"位图+它自己的缓存文件"，缓存随时会被清 → 优先存我们自己的副本
+      if (files.length === 1 && /\.(?:png|jpe?g|bmp|webp)$/i.test(files[0]!) && (await tryPasteImage())) return true;
+      await insertFiles(files).catch(() => {});
+      return true;
+    };
+    // 剪贴板是文件时，浏览器仍会触发一次 paste(实测类型只有 text/uri-list、内容为空) → 拦掉，别给 claude 发空粘贴。
+    // 位图粘贴带一个 image.png，照旧放行。
+    const onPasteCapture = (ev: ClipboardEvent) => {
+      const cd = ev.clipboardData;
+      if (!cd || cd.getData("text/plain")) return;
+      if ([...cd.files].some((f) => f.type.startsWith("image/"))) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    host.addEventListener("paste", onPasteCapture, true);
+    // 拖文件进终端 → 同样写入路径。坐标是物理像素。
+    let unlistenDrop: UnlistenFn | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent(({ payload: d }) => {
+        if (!activeRef.current) return;
+        if (d.type === "leave") return setDropOver(false);
+        const r = host.getBoundingClientRect();
+        const x = d.position.x / window.devicePixelRatio;
+        const y = d.position.y / window.devicePixelRatio;
+        const inside = r.width > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        if (d.type !== "drop") return setDropOver(inside);
+        setDropOver(false);
+        if (inside) {
+          void insertFiles(d.paths).catch(() => {});
+          term.focus();
+        }
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unlistenDrop = un;
+      })
+      .catch(() => {});
 
     // Ctrl+A："全选输入框"。TUI 没有真正的选区概念，这里在 xterm 层识别底部输入框
     // (❯/> 提示行 + 上下横线边框)并把框内文本选中——随后 Ctrl+C 即可复制。
@@ -438,7 +543,7 @@ function TerminalView({
         for (let r = reg.startRow; r <= reg.endRow; r++) {
           s += reg.buf.getLine(reg.top + r)?.translateToString(true) ?? "";
         }
-        return s;
+        return s.replace(/\s+/g, ""); // 折行会带缩进，把文件名从中间拆开 → 去空白再比对
       } catch {
         return null;
       }
@@ -569,9 +674,9 @@ function TerminalView({
         if (selectInputBox()) return false;
         return true;
       }
-      // Ctrl+V：先看是不是图片(异步存文件+插路径)；文字则交给浏览器原生 paste 粘一次。return false 抑制 ^V。
+      // Ctrl+V：先看是不是文件/图片(异步插路径)；文字则交给浏览器原生 paste 粘一次。return false 抑制 ^V。
       if (ctrl && !e.shiftKey && (e.key === "v" || e.key === "V")) {
-        void tryPasteImage();
+        void pasteFilesOrImage();
         return false;
       }
       if (ctrl && !e.shiftKey && (e.key === "c" || e.key === "C")) {
@@ -640,12 +745,26 @@ function TerminalView({
         term.clearSelection();
         return;
       }
-      // 右键无选区：先试贴图，不是图片再贴文字
-      void tryPasteImage().then((done) => {
+      // 正悬停在图片路径上(缩略图已弹出)：右键是对这张图操作，不是粘贴
+      if (hoverPath) {
+        const path = hoverPath;
+        hideHover();
+        openImgMenu(ev, path);
+        return;
+      }
+      // 右键无选区：先试文件/图片，都不是再贴文字
+      void pasteFilesOrImage().then((done) => {
         if (!done) doPaste();
       });
     };
     host.addEventListener("contextmenu", onContextMenu);
+    // 右键全由我们处理(复制/粘贴/图片菜单)，不上报给 claude：新版 claude 开了鼠标跟踪，收到右键会自己再读一次
+    // 剪贴板粘进去 → 文字贴出两份(还会迟到，混进后面的输入)
+    const swallowRight = (ev: globalThis.MouseEvent) => {
+      if (ev.button === 2) ev.stopPropagation();
+    };
+    host.addEventListener("mousedown", swallowRight, true);
+    host.addEventListener("mouseup", swallowRight, true);
 
     // 输入法候选框兜底：xterm 用隐藏 textarea 贴光标处给 IME 定位，但只在光标移动/resize/
     // compositionstart 时同步；窗口失焦再回来时锚点可能陈旧 → Windows IME 拿不到光标坐标
@@ -708,7 +827,9 @@ function TerminalView({
     // 可点击路径：.md 点击→VSCode 打开、.html 点击→浏览器打开、图片→悬停出缩略图 / 点击在 App 内放大。
     // claude 不会往终端里"画"图，只打印图片路径(如截图对比 cow-compare.png)——在这层识别路径给预览，
     // 不依赖 Sixel/iTerm2 图片协议，也不怕 ConPTY 吞转义序列。
-    const IMG_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+    // 目录没有扩展名、文件名可能带空格/中文 → 光靠正则认不出，盘符开头的交给 Rust 问文件系统(resolve_paths)。
+    const FILE_RE = /\.(?:md|markdown|html?|png|jpe?g|gif|webp|bmp|svg)$/i;
+    const ABS_RE = /(?<![A-Za-z])[A-Za-z]:[\\/]/g;
     const PATH_RE =
       // 两个后顾：盘符前不能紧跟字母(否则 https:// 的 "s:/" 被当盘符)、相对路径不能从 URL/路径中间起头
       /(?:(?<![A-Za-z])[A-Za-z]:[\\/][^\s"'`<>|*?]+?|(?<![\w:/\\.\-])\.{0,2}[\\/]?[\w.\-][\w.\-\\/]*?)\.(?:md|markdown|html?|png|jpe?g|gif|webp|bmp|svg)\b/gi;
@@ -735,19 +856,21 @@ function TerminalView({
     // 把相邻两行拼起来找"跨行"的路径：claude(Ink) 自己按宽度硬折行，长路径会被拆成两行、第二行还带缩进。
     // 只在上一行几乎写满(末字符在右边缘附近)且末尾不是空白时才拼，避免把无关的两行误连。
     type Pos = { x: number; y: number };
-    const scan = (ys: number[]): { text: string; start: Pos; end: Pos; cross: boolean }[] => {
+    type Hit = { text: string; start: Pos; end: Pos; cross: boolean };
+    type Joined = { text: string; pos: Pos[]; boundary: number };
+    const join = (ys: number[]): Joined | null => {
       let text = "";
       const pos: Pos[] = [];
       let boundary = -1;
       for (let i = 0; i < ys.length; i++) {
         const lc = lineCells(ys[i]!);
-        if (!lc) return [];
+        if (!lc) return null;
         let t = lc.text;
         let off = 0;
         if (i > 0) {
           const prevEnd = text.replace(/\s+$/, "");
           const lastCol = pos[prevEnd.length - 1]?.x ?? 0;
-          if (!prevEnd || lastCol < term.cols - 14) return []; // 上一行没写满 → 不是折行
+          if (!prevEnd || lastCol < term.cols - 14) return null; // 上一行没写满 → 不是折行
           text = prevEnd;
           pos.length = prevEnd.length;
           boundary = text.length;
@@ -757,84 +880,138 @@ function TerminalView({
         for (let k = 0; k < t.length; k++) pos.push({ x: (lc.colAt[k + off] ?? 0) + 1, y: ys[i]! + 1 });
         text += t;
       }
-      const out: { text: string; start: Pos; end: Pos; cross: boolean }[] = [];
-      PATH_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = PATH_RE.exec(text)) !== null) {
-        const s0 = m.index;
-        const e0 = m.index + m[0].length - 1;
-        out.push({
-          text: m[0],
-          start: pos[s0]!,
-          end: pos[e0]!,
-          cross: boundary > 0 && s0 < boundary && e0 >= boundary,
+      return { text, pos, boundary };
+    };
+    const toHit = (j: Joined, s0: number, len: number): Hit => ({
+      text: j.text.slice(s0, s0 + len),
+      start: j.pos[s0]!,
+      end: j.pos[s0 + len - 1]!,
+      cross: j.boundary > 0 && s0 < j.boundary && s0 + len > j.boundary,
+    });
+    const regexHits = (j: Joined): Hit[] => [...j.text.matchAll(PATH_RE)].map((m) => toHit(j, m.index, m[0].length));
+    // 盘符起头的片段 → 磁盘上真实存在的部分。短时缓存：鼠标在几行间来回移动时不反复问
+    type Found = { len: number; dir: boolean } | null;
+    const foundCache = new Map<string, { at: number; r: Found }>();
+    const absTails = (j: Joined) => [...j.text.matchAll(ABS_RE)].map((m) => ({ at: m.index, tail: j.text.slice(m.index).trimEnd() }));
+    const resolveTails = async (tails: string[]) => {
+      const now = performance.now();
+      const need = [...new Set(tails)].filter((t) => !(now - (foundCache.get(t)?.at ?? -1e9) < 3000));
+      if (!need.length) return;
+      // 掉线的网络盘可能卡很久 → 1.5s 没结果就当没有，别拖住同一行的其它链接
+      const out = await Promise.race([
+        invoke<Found[]>("resolve_paths", { texts: need }).catch(() => null),
+        new Promise<null>((r) => window.setTimeout(() => r(null), 1500)),
+      ]);
+      if (foundCache.size > 300) foundCache.clear();
+      need.forEach((t, i) => foundCache.set(t, { at: now, r: out?.[i] ?? null }));
+    };
+    const diskHits = (j: Joined): Hit[] =>
+      absTails(j).flatMap(({ at, tail }) => {
+        const r = foundCache.get(tail)?.r;
+        return r && (r.dir || FILE_RE.test(tail.slice(0, r.len))) ? [toHit(j, at, r.len)] : [];
+      });
+    // 只留最近一张：几十 MB 的 GIF 不能攒着；悬停后紧接着点击时直接复用，不重读。
+    let lastImg: { path: string; url: string; at: number } | null = null;
+    let loading: { path: string; p: Promise<string> } | null = null; // 同一张正在读 → 等它，不重复读
+    const loadImg = (path: string): Promise<string> => {
+      if (loading?.path === path) return loading.p;
+      if (lastImg?.path === path && performance.now() - lastImg.at < 15000) return Promise.resolve(lastImg.url);
+      const p = loadImageBlob(path, info.cwd || "")
+        .then((url) => {
+          const old = lastImg;
+          lastImg = { path, url, at: performance.now() };
+          if (old) window.setTimeout(() => URL.revokeObjectURL(old.url), 3000);
+          return url;
+        })
+        .finally(() => {
+          if (loading?.p === p) loading = null;
         });
-      }
-      return out;
+      loading = { path, p };
+      return p;
     };
-    const imgCache = new Map<string, string>(); // 路径 → data URL
-    const loadImg = async (path: string): Promise<string> => {
-      const hit = imgCache.get(path);
-      if (hit) return hit;
-      const url = await invoke<string>("read_file_b64", { path, base: info.cwd || "" });
-      if (imgCache.size > 30) imgCache.clear();
-      imgCache.set(path, url);
-      return url;
+    const hideHover = () => {
+      window.clearTimeout(hideTimer);
+      hoverSeq++;
+      hoverPath = "";
+      setHoverImg(null);
     };
-    let hoverSeq = 0;
-    const makeLink = (h: { text: string; start: Pos; end: Pos }): ILink => {
+    disposeImg = () => {
+      window.clearTimeout(hideTimer);
+      if (lastImg) URL.revokeObjectURL(lastImg.url);
+    };
+    const makeLink = (h: Hit): ILink => {
       const path = h.text;
       const isImg = IMG_RE.test(path);
+      const fail = (e: unknown) => setTip({ text: `${baseName(path) || path}：${String(e)}`, bad: true });
       return {
         range: { start: h.start, end: h.end },
         text: path,
-        activate: () => {
+        activate: (ev: MouseEvent) => {
+          if (ev.button !== 0) return; // xterm 对任何键抬起都会激活；右键留给复制/粘贴
           if (isImg) {
             void loadImg(path)
-              .then((url) => setZoomChip({ url, name: path.split(/[\\/]/).pop() || path, w: 0, h: 0, path }))
-              .catch((e) => setHoverImg({ url: "", err: String(e), x: 0, y: 0 }));
+              .then((url) => {
+                hideHover();
+                setZoomChip({ url, name: baseName(path), w: 0, h: 0, path });
+              })
+              .catch(fail);
           } else {
-            void invoke("open_path", { path, base: info.cwd || "" }).catch(() => {});
+            void invoke("open_path", { path, base: info.cwd || "" }).catch(fail);
           }
         },
         hover: isImg
           ? (ev: MouseEvent) => {
+              // claude 每重绘一帧(动画/吐字)，xterm 都会对鼠标下的链接先 leave 再 hover。
+              // 同一张图就当没离开过，否则大图永远等不到读完、缩略图还会狂闪
+              window.clearTimeout(hideTimer);
+              if (hoverPath === path) return;
               const seq = ++hoverSeq;
               const x = ev.clientX;
               const y = ev.clientY;
+              hoverPath = path;
+              const slow = window.setTimeout(() => seq === hoverSeq && setHoverImg({ url: "", x, y }), 250);
               void loadImg(path)
                 .then((url) => seq === hoverSeq && setHoverImg({ url, x, y }))
-                .catch(() => {});
+                .catch((e) => seq === hoverSeq && setHoverImg({ url: "", x, y, err: String(e) }))
+                .finally(() => window.clearTimeout(slow));
             }
           : undefined,
         leave: isImg
           ? () => {
-              hoverSeq++;
-              setHoverImg(null);
+              window.clearTimeout(hideTimer);
+              hideTimer = window.setTimeout(hideHover, 120);
             }
           : undefined,
       };
     };
+    const overlaps = (a: Hit, b: Hit) => {
+      const v = (p: Pos) => p.y * 10000 + p.x;
+      return v(a.start) <= v(b.end) && v(a.end) >= v(b.start);
+    };
+    let linkSeq = 0;
     term.registerLinkProvider({
       provideLinks(line: number, callback: (links: ILink[] | undefined) => void) {
         const y0 = line - 1;
-        // 先找跨行的路径：本行是前半截(与下一行拼) / 本行是后半截(与上一行拼)
-        const cross = [
-          ...scan([y0, y0 + 1]).filter((h) => h.cross),
-          ...(y0 > 0 ? scan([y0 - 1, y0]).filter((h) => h.cross) : []),
-        ];
-        // 本行在跨行链接里占的列区间。和它重叠的"本行内"匹配要丢掉——后半截 `\cow-compare.png` 自己也像个
-        // 相对路径，若留着，鼠标在第二行命中的是这个读不到文件的假链接(实测：只有悬停第一行才出图)
-        const covered = cross.map((h) => ({
-          from: h.start.y === line ? h.start.x : 1,
-          to: h.end.y === line ? h.end.x : term.cols,
-        }));
-        const links: ILink[] = cross.map(makeLink);
-        for (const h of scan([y0])) {
-          if (covered.some((c) => h.start.x <= c.to && h.end.x >= c.from)) continue;
-          links.push(makeLink(h)); // 本行内完整的路径
-        }
-        callback(links.length ? links : undefined);
+        const seq = ++linkSeq;
+        const one = join([y0]);
+        // 跨行的路径：本行是前半截(与下一行拼) / 本行是后半截(与上一行拼)
+        const two = [join([y0, y0 + 1]), y0 > 0 ? join([y0 - 1, y0]) : null].filter((j): j is Joined => !!j);
+        const finish = () => {
+          // 优先级：跨行 > 本行，磁盘确认过的 > 正则猜的；重叠的只留先到的。
+          // (后半截 `\cow-compare.png` 自己也像个相对路径，若留着，鼠标在第二行命中的是读不到文件的假链接)
+          const cands = [
+            ...two.flatMap((j) => diskHits(j).filter((h) => h.cross)),
+            ...two.flatMap((j) => regexHits(j).filter((h) => h.cross)),
+            ...(one ? [...diskHits(one), ...regexHits(one)] : []),
+          ];
+          const kept: Hit[] = [];
+          for (const h of cands) if (!kept.some((k) => overlaps(k, h))) kept.push(h);
+          callback(kept.length ? kept.map(makeLink) : undefined);
+        };
+        const tails = [...(one ? [one] : []), ...two].flatMap((j) => absTails(j).map((t) => t.tail));
+        if (!tails.length) return finish();
+        // 鼠标已移到别的行(又问了一次)就不回了，免得把旧行的链接塞给新行
+        void resolveTails(tails).then(() => seq === linkSeq && !disposed && finish());
       },
     });
 
@@ -1013,8 +1190,13 @@ function TerminalView({
       window.removeEventListener("focus", onWinFocus);
       document.removeEventListener("visibilitychange", onVisibility);
       unlistenTauriFocus?.();
+      unlistenDrop?.();
+      host.removeEventListener("paste", onPasteCapture, true);
+      disposeImg();
       term.textarea?.removeEventListener("keydown", onImeKeydown, true);
       host.removeEventListener("contextmenu", onContextMenu);
+      host.removeEventListener("mousedown", swallowRight, true);
+      host.removeEventListener("mouseup", swallowRight, true);
       try {
         ro.disconnect();
       } catch {
@@ -1243,7 +1425,7 @@ function TerminalView({
           </button>
         </div>
       )}
-      <div className="terminal-host" ref={hostRef} />
+      <div className={`terminal-host${dropOver ? " drop-over" : ""}`} ref={hostRef} />
       {imgChips.length > 0 && (
         <div className="term-img-chips" style={{ bottom: chipBottom }}>
           {imgChips.map((c, i) => (
@@ -1252,6 +1434,7 @@ function TerminalView({
               key={i}
               title={`${c.name}  ${c.w}×${c.h} · ${tr("点击放大")}`}
               onClick={() => setZoomChip(c)}
+              onContextMenu={(e) => openImgMenu(e, c.path)}
             >
               <img src={c.url} alt="" />
               <span className="tic-meta">
@@ -1274,7 +1457,7 @@ function TerminalView({
           ))}
         </div>
       )}
-      {hoverImg && hoverImg.url && (
+      {hoverImg && (
         <div
           className="term-img-hover"
           style={{
@@ -1282,19 +1465,51 @@ function TerminalView({
             top: hoverImg.y + 260 > window.innerHeight ? Math.max(8, hoverImg.y - 260) : hoverImg.y + 18,
           }}
         >
-          <img src={hoverImg.url} alt="" />
-          <span>{tr("点击放大")}</span>
-        </div>
-      )}
-      {hoverImg && hoverImg.err && (
-        <div className="term-img-err" onClick={() => setHoverImg(null)}>
-          {tr("图片打不开：")}
-          {hoverImg.err}
+          {hoverImg.url && <img src={hoverImg.url} alt="" />}
+          <span>
+            {hoverImg.err
+              ? tr("图片打不开：") + hoverImg.err
+              : hoverImg.url
+                ? tr("点击放大 · 右键复制")
+                : tr("加载中…")}
+          </span>
         </div>
       )}
       {zoomChip && (
-        <div className="term-img-zoom" onClick={() => setZoomChip(null)} title={tr("点击任意处关闭")}>
+        <div
+          className="term-img-zoom"
+          onClick={() => setZoomChip(null)}
+          onContextMenu={(e) => openImgMenu(e, zoomChip.path)}
+          title={tr("点击任意处关闭 · 右键复制")}
+        >
           <img src={zoomChip.url} alt={zoomChip.name} />
+        </div>
+      )}
+      {imgMenu && (
+        <div
+          className="ctx-backdrop"
+          onClick={() => setImgMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setImgMenu(null);
+          }}
+        >
+          <div className="ctx-menu" style={{ left: imgMenu.x, top: imgMenu.y }} onClick={(e) => e.stopPropagation()}>
+            <button className="ctx-item" onClick={() => runImgMenu("copy_image_file")}>
+              {/\.gif$/i.test(imgMenu.path) ? tr("复制 GIF") : tr("复制图片")}
+            </button>
+            <button className="ctx-item" onClick={() => runImgMenu("open_path")}>
+              {tr("用默认程序打开")}
+            </button>
+            <button className="ctx-item" onClick={() => runImgMenu("reveal_path")}>
+              {tr("在文件夹中显示")}
+            </button>
+          </div>
+        </div>
+      )}
+      {tip && (
+        <div className={`term-tip${tip.bad ? " bad" : ""}`} onClick={() => setTip(null)}>
+          {tip.text}
         </div>
       )}
     </div>

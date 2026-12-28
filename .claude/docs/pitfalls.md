@@ -196,6 +196,15 @@ FitAddon.proposeDimensions 拿 **父容器 computed height** 当可用高度（�
   只有「立体声混音」不算。测试可装虚拟声卡（VB-CABLE）当麦克风。
 - claude 进程起来后改不了语音参数 → 绑定/改语言后终端要重开（App 会提示并给「重开终端」按钮）。
 
+### C16. 终端链接 / 粘贴文件 / 右键（2026-12-28 实测）
+- claude 每重绘一帧，xterm 都会对鼠标下的链接先 `leave` 再 `hover`。异步加载的预览若在 leave 时立刻作废，
+  动画期间就永远出不来 → leave 延迟 120ms 生效，同一路径的重复 hover 忽略，同一张图的读取去重。
+- xterm 对**任何**鼠标键抬起都会触发链接 `activate`，要自己判断 `ev.button === 0`。
+- 新版 claude 开了鼠标跟踪，收到右键会自己读剪贴板粘一次 → 右键的 mousedown/mouseup 在捕获阶段拦掉，不上报。
+- 网页剪贴板 API 拿不到复制的文件(只有空的 `text/uri-list`)，路径由 Rust 读 CF_HDROP(`src-tauri/src/files.rs`)。
+- 复制 GIF 必须把**文件**放进剪贴板；复制成位图只剩一帧。
+- explorer.exe 的参数：正斜杠、`"…\"` 结尾会不报错地打开「文档」；逗号在引号外会被当分隔符 → 统一走 `files::explorer_open`。
+
 ## D. Windows 专属
 
 ### D1. .bat/.cmd 必须 CRLF + 纯 ASCII

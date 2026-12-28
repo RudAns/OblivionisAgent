@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "oblivionis-desktop"
-version = "0.9.23"
+version = "0.9.24"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2514,6 +2514,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "vte",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

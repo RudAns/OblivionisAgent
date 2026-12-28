@@ -420,7 +420,13 @@ export const EN: Record<string, string> = {
   "下一个 (Enter)": "Next (Enter)",
   "关闭 (Esc)": "Close (Esc)",
   "移除预览（不影响已粘进输入的路径）": "Remove preview (doesn't affect paths already pasted into input)",
-  "点击任意处关闭": "Click anywhere to close",
+  "点击任意处关闭 · 右键复制": "Click anywhere to close · right-click to copy",
+  "点击放大 · 右键复制": "Click to enlarge · right-click to copy",
+  "复制 GIF": "Copy GIF",
+  "复制图片": "Copy image",
+  "用默认程序打开": "Open with default app",
+  "在文件夹中显示": "Show in folder",
+  "已复制 {0}": "Copied {0}",
   "图片打不开：": "Can't open image: ",
   "真实终端仅在桌面应用中可用（浏览器开发版不支持）。":
     "A real terminal is only available in the desktop app (not in the browser dev build).",
@@ -517,7 +523,6 @@ export const EN: Record<string, string> = {
   "重新扫描（有新文档时点它）": "Rescan (click when new docs appear)",
   "此目录下没有 .md / .html 文档。": "No .md / .html docs in this directory.",
   "← 左侧选一个文档": "← Pick a document on the left",
-  "用默认程序打开": "Open with default app",
   "已复制 ✓": "Copied ✓",
   // 文档查看器：搜索 / 近期 / UX
   "搜索本工作区文件…": "Search files in this workspace…",

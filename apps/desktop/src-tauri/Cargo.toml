@@ -1,6 +1,6 @@
 [package]
 name = "oblivionis-desktop"
-version = "0.9.23"
+version = "0.9.24"
 description = "OblivionisAgent desktop (Tauri)"
 edition = "2021"
 rust-version = "1.77"
@@ -30,6 +30,8 @@ portable-pty = "0.8"
 base64 = "0.22"
 # ui-slow.log 时间戳用本地时间
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# 剪贴板里的文件(CF_HDROP)读写，见 src/files.rs；版本与依赖树里已有的一致
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell"] }
 # 飞书 App Secret 存进 Windows 凭据管理器（不再明文落 config.json）
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 

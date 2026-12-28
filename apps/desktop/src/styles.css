@@ -3188,7 +3188,11 @@ button.primary {
   font-size: 11px;
   color: var(--muted);
 }
-.term-img-err {
+.terminal-host.drop-over {
+  outline: 2px dashed rgba(var(--accent-rgb), 0.7);
+  outline-offset: -4px;
+}
+.term-tip {
   position: fixed;
   right: 16px;
   bottom: 16px;
@@ -3197,10 +3201,15 @@ button.primary {
   padding: 8px 12px;
   border-radius: 8px;
   background: var(--card);
-  border: 1px solid rgba(244, 112, 103, 0.5);
-  color: #f47067;
+  border: 1px solid var(--border);
+  color: var(--text);
   font-size: 12px;
+  overflow-wrap: anywhere;
   cursor: pointer;
+}
+.term-tip.bad {
+  border-color: rgba(244, 112, 103, 0.5);
+  color: #f47067;
 }
 
 /* ---- 知识收件箱 ---- */

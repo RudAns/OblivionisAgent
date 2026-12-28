@@ -6,6 +6,8 @@
 //  2) 提供原生交互式终端(PTY)：用 portable-pty 起一个交互式 `claude`，前端 xterm.js 观看/输入。
 //     （这条不依赖任何 Node 原生模块，打包后即可用。）
 
+mod files;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -590,15 +592,13 @@ fn open_path(path: String, base: String) -> Result<(), String> {
     if lower_raw.contains("://") || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
         return Err("只支持打开 http(s) 链接和本机文件".into());
     }
-    let p = std::path::Path::new(trimmed);
-    let full = if p.is_absolute() || base.is_empty() {
-        p.to_path_buf()
-    } else {
-        std::path::Path::new(&base).join(p)
-    };
+    let full = files::resolve(trimmed, &base);
     let full_str = full.to_string_lossy().to_string();
     if full_str.starts_with("\\\\") {
         return Err("不支持网络路径".into());
+    }
+    if full.is_dir() {
+        return files::explorer_open(&full); // 目录 → 资源管理器
     }
     let ext = full.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     const VIEWABLE: &[&str] = &[
@@ -619,11 +619,20 @@ fn open_path(path: String, base: String) -> Result<(), String> {
     if !full.is_file() {
         return Err("文件不存在".into());
     }
-    std::process::Command::new("explorer.exe")
-        .arg(&full)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    files::explorer_open(&full)
+}
+
+/// 在资源管理器里选中文件(终端图片预览的右键菜单)。
+#[tauri::command]
+fn reveal_path(path: String, base: String) -> Result<(), String> {
+    let full = files::resolve(&path, &base);
+    if full.to_string_lossy().starts_with("\\\\") {
+        return Err("不支持网络路径".into());
+    }
+    if !full.is_file() {
+        return Err("文件不存在".into());
+    }
+    files::explorer_reveal(&full)
 }
 
 /// 找 VSCode 主程序：PATH 里某个 `...\bin\code.cmd` 的上一级就是 Code.exe。
@@ -1240,23 +1249,10 @@ fn write_text_file_blocking(path: String, content: String) -> Result<String, Str
     Ok(p.to_string_lossy().to_string())
 }
 
-/// 把本地图片读成 data URL——让 Markdown 里的相对路径图片在 webview 里直接显示，
-/// 免去配置 Tauri asset 协议/scope。path 为相对路径时按 base（文件所在目录）解析。
-fn read_file_b64_blocking(path: String, base: String) -> Result<String, String> {
-    let p = std::path::Path::new(&path);
-    let full = if p.is_absolute() || base.is_empty() {
-        p.to_path_buf()
-    } else {
-        std::path::Path::new(&base).join(p)
-    };
-    let meta = std::fs::metadata(&full).map_err(|e| e.to_string())?;
-    const MAX: u64 = 8 * 1024 * 1024;
-    if meta.len() > MAX {
-        return Err("图片过大".into());
-    }
-    let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
-    let ext = full.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let mime = match ext.as_str() {
+/// 只认图片：其它类型一律拒(否则任意网页脚本能读 ~/.claude/.credentials.json 等)。
+fn image_mime(p: &std::path::Path) -> Result<&'static str, String> {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    Ok(match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -1264,10 +1260,24 @@ fn read_file_b64_blocking(path: String, base: String) -> Result<String, String> 
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
-        // 只给文档查看器显示图片用：其它类型一律拒(否则任意网页脚本能读 ~/.claude/.credentials.json 等)
         _ => return Err("只支持读取图片".into()),
-    };
-    Ok(format!("data:{};base64,{}", mime, b64_encode(&bytes)))
+    })
+}
+
+fn read_image(full: &std::path::Path, max_mb: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(full).map_err(|e| e.to_string())?;
+    if meta.len() > max_mb * 1024 * 1024 {
+        return Err(format!("图片过大（{} MB，上限 {max_mb} MB）", meta.len() / 1024 / 1024));
+    }
+    std::fs::read(full).map_err(|e| e.to_string())
+}
+
+/// 把本地图片读成 data URL——让 Markdown 里的相对路径图片在 webview 里直接显示，
+/// 免去配置 Tauri asset 协议/scope。path 为相对路径时按 base（文件所在目录）解析。
+fn read_file_b64_blocking(path: String, base: String) -> Result<String, String> {
+    let full = files::resolve(&path, &base);
+    let mime = image_mime(&full)?;
+    Ok(format!("data:{};base64,{}", mime, b64_encode(&read_image(&full, 8)?)))
 }
 
 /// 极简 base64 编码（标准字母表 + padding）——避免为一处图片引入额外 crate。
@@ -1484,6 +1494,42 @@ async fn read_file_b64(path: String, base: String) -> Result<String, String> {
     off_main("read_file_b64", move || read_file_b64_blocking(path, base)).await?
 }
 
+/// 终端图片预览：原样返回字节(前端做成 blob URL)。录屏 GIF 常有几十 MB，走 base64 会又慢又占内存。
+#[tauri::command]
+async fn read_image_bytes(path: String, base: String) -> Result<tauri::ipc::Response, String> {
+    off_main("read_image_bytes", move || {
+        let full = files::resolve(&path, &base);
+        image_mime(&full)?;
+        read_image(&full, 300).map(tauri::ipc::Response::new)
+    })
+    .await?
+}
+
+/// 终端里一行文字中的盘符路径 → 实际存在的部分有多长、是不是目录。见 files::find_existing。
+#[tauri::command]
+async fn resolve_paths(texts: Vec<String>) -> Result<Vec<Option<files::Found>>, String> {
+    off_main("resolve_paths", move || texts.iter().take(16).map(|t| files::find_existing(t)).collect()).await
+}
+
+#[tauri::command]
+async fn clipboard_files() -> Result<Vec<String>, String> {
+    off_main("clipboard_files", files::clipboard_files).await?
+}
+
+/// 把图片文件本身复制到剪贴板(粘到飞书等保留 GIF 动画)。
+#[tauri::command]
+async fn copy_image_file(path: String, base: String) -> Result<(), String> {
+    off_main("copy_image_file", move || {
+        let full = files::resolve(&path, &base);
+        image_mime(&full)?;
+        if !full.is_file() {
+            return Err("文件不存在".into());
+        }
+        files::copy_file(&full)
+    })
+    .await?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1510,7 +1556,7 @@ pub fn run() {
             pty_open, pty_write, pty_resize, pty_close, save_paste_image, open_path,
             context_estimate, claude_stats, claude_status, app_version, set_feishu_secret, has_feishu_secret,
             reports_dir, open_md_viewer, open_canvas_window, session_dirs, list_md_files, read_md, read_file_b64,
-            write_text_file, log_ui_stall
+            write_text_file, log_ui_stall, reveal_path, read_image_bytes, resolve_paths, clipboard_files, copy_image_file
         ])
         .setup(|app| {
             spawn_main_thread_watchdog(app.handle().clone());
